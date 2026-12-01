@@ -114,7 +114,11 @@ def _units(root: Path):
     yield from (("generated_images", path) for path in _children(root / "generated_images"))
     for category in MATERIALS:
         yield from ((category, path) for path in _children(root / category))
-    yield from (("projects/redcube-ai", path) for path in _children(root / "projects/redcube-ai/workspaces"))
+    redcube = root / "projects/redcube-ai/workspaces"
+    if any(path.is_symlink() for path in (root / "projects", redcube.parent, redcube)):
+        yield "projects/redcube-ai", redcube
+    else:
+        yield from (("projects/redcube-ai", path) for path in _children(redcube))
     for automation in _children(root / "automations"):
         if automation.is_symlink() or not automation.is_dir():
             continue

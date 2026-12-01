@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import errno
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 from contextlib import contextmanager
 from typing import Iterable
@@ -224,30 +227,31 @@ def _relative_file(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
-def _capture_file(path: Path, destination: Path) -> None:
-    """Pin the inode before scanning; renaming the live file cannot invalidate it."""
-    import errno
-    import os
-    import stat
-
+def _capture_file(path: Path, destination: Path) -> bool:
+    """Capture a private prefix from one open file, even if Codex moves it."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.link(path, destination, follow_symlinks=False)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
-        if exc.errno not in {errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP}:
-            raise
-        # A source on another filesystem cannot be hardlinked into local staging.
-        # Keep an open file descriptor across the copy, including concurrent renames.
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as source:
-            metadata = os.fstat(source.fileno())
-            if not stat.S_ISREG(metadata.st_mode):
-                raise ValueError(f"archive source is not a regular file: {path}")
-            with destination.open("xb") as output:
-                shutil.copyfileobj(source, output)
-            os.chmod(destination, stat.S_IMODE(metadata.st_mode))
-            os.utime(destination, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
-    if not stat.S_ISREG(destination.lstat().st_mode):
-        raise ValueError(f"archive capture must be a regular file, not a link: {path}")
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"archive capture must be a regular file, not a link: {path}") from exc
+        raise
+    with os.fdopen(descriptor, "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"archive source is not a regular file: {path}")
+        remaining = before.st_size
+        with destination.open("xb") as output:
+            while remaining:
+                chunk = source.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    break
+                output.write(chunk)
+                remaining -= len(chunk)
+        after = os.fstat(source.fileno())
+    os.chmod(destination, stat.S_IMODE(before.st_mode))
+    os.utime(destination, ns=(before.st_atime_ns, before.st_mtime_ns))
+    return bool(remaining) or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
 
 
 def _scan_source(
@@ -286,15 +290,17 @@ def _scan_source(
         if captured is not None:
             read_path = captured / _relative_file(root, path)
             try:
-                _capture_file(path, read_path)
+                capture_changed = _capture_file(path, read_path)
             except FileNotFoundError:
                 # Codex archives by renaming sessions/<date>/<name> into this
                 # exact bucket. Capture its current bytes; never omit a member.
                 if item.kind == "file_tree" or path.relative_to(root).parts[0] != "sessions":
                     raise
                 relocated = root / "archived_sessions" / path.name
-                _capture_file(relocated, read_path)
+                capture_changed = _capture_file(relocated, read_path)
                 warnings.append(f"relocated-during-capture:{path}")
+            if capture_changed:
+                warnings.append(f"unstable:{path}")
         before = read_path.stat()
         digest = _sha256_file(read_path)
         after = read_path.stat()

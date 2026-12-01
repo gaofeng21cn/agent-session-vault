@@ -125,6 +125,24 @@ def test_symlink_and_live_roots_cannot_be_cleanup_candidates(cold_environment):
             cold._category(root, root / relative)
 
 
+def test_linked_project_root_does_not_abort_inventory(cold_environment):
+    config, run_dir, root, _, now = cold_environment
+    outside = root.parent / "external"
+    batch = outside / "redcube-ai/workspaces/cold-batch"
+    batch.mkdir(parents=True)
+    (batch / "data.bin").write_bytes(b"external project")
+    (root / "projects").symlink_to(outside, target_is_directory=True)
+
+    cold.inventory(config, run_dir, now=now)
+
+    items = maintenance.read_json(run_dir / "cold-inventory.json")["units"]
+    project = [item for item in items if item["category"] == "projects/redcube-ai"]
+    assert len(project) == 1
+    assert project[0]["source"] == str(root / "projects/redcube-ai/workspaces")
+    assert project[0]["status"] == "keep_unknown_or_link"
+    assert any(item["status"] == "cold_for_review" for item in items)
+
+
 def test_unexpected_trash_file_or_directory_stops_exact_purge(tmp_path):
     trash = tmp_path / "dedicated"
     trash.mkdir()

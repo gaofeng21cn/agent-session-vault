@@ -122,6 +122,7 @@ with a manifest and retries the official sync once; recent or unproven sessions
 are left in place. The receipt records the repair and retry evidence under
 `source_sync.antigravity.repair` and `attempts`. ZCode SQLite is snapshotted and converted to usage-only JSONL;
 conversation content is not copied from the database.
+If an OpenClaw `transcript_events` row has neither event text nor a compressed payload, the projection skips that payload-less row and continues with decodable events. A projection-version change rebuilds the OpenClaw cache.
 It uses a process lock and writes `current.json`, per-run logs, and a terminal
 `receipt.json` below the configured file's `ops/daily-tokscale` directory unless
 `--run-root` overrides it.
@@ -203,7 +204,7 @@ historical session triggers a cycle immediately without waiting for
 `cadence_days`. The cadence is only the fallback interval when all historical
 sessions are covered.
 
-The cycle scans configured Codex sources, backs up pinned files into the
+The cycle scans configured Codex sources, backs up captured files into the
 `restic` repository (`<archive.root>/repo`), commits authenticated snapshot
 manifests, writes catalog segments, performs deep verification (`restic ls` +
 `restic check --read-data`), and writes receipts. It never prunes local
@@ -266,14 +267,13 @@ full-fidelity members and are not added to the Tokscale projection. They can be
 pruned after the same deep archive and restore checks when they are cold; the
 Tokscale dry-run must remain unchanged before and after the operation.
 
-During snapshot construction, discovered Codex files are pinned in a temporary
-private capture before hashing, parsing, and staging an independent payload copy
-so live source hardlink counts (`st_nlink`) are never held open after build. A
-capture uses hardlinks with an open-descriptor copy fallback when cross-device;
-no symlinks are created. Codex can move a captured session from `sessions` to
-`archived_sessions` while the cycle continues. A move immediately before
-capture is resolved only to the exact archived filename and recorded as a
-`relocated-during-capture` warning.
+During snapshot construction, the cycle copies each Codex file into a private
+capture from an open descriptor, bounded by the size observed at open. Hashing,
+parsing and staging all use that same copy. A change detected during copying
+is recorded as an `unstable` warning. Codex can move a captured session from
+`sessions` to `archived_sessions` while the cycle continues. A move immediately
+before capture is resolved only to the exact archived filename and recorded as
+a `relocated-during-capture` warning.
 
 Snapshot construction or publish failures return terminal JSON with
 `status: "failed"`, failing phase `reason`, `error`, and the exact
@@ -395,7 +395,8 @@ limited to visualizations, generated_images, independent recovery/backup history
 RedCube workspaces, automation history batches, old standalone releases and
 marketplace `.staging` sub-batches. Databases, live sessions, analytics inputs and
 current controls are excluded. Every category has a summary, including empty ones.
-Scanning does not follow symlinks; cross-volume trees, special files and active-lock
+Scanning does not follow symlinks. A linked RedCube workspace root is listed as
+retained while the other categories continue. Cross-volume trees, special files and active-lock
 material are retained.
 
 AI reviews purpose, whole-batch completion, current pointers, processes and current
