@@ -110,6 +110,7 @@ cache。Antigravity language server 不可用时记为 `skipped_unavailable`，�
 带 manifest 的可恢复 quarantine，最多重试一次官方同步；近期或无法证明陈旧的会话不会移动。
 回执中的 `source_sync.antigravity.repair` 和 `attempts` 记录修复与重试证据。
 ZCode SQLite 会先生成一致快照，再转为只含用量的 JSONL；不会从数据库复制对话正文。
+OpenClaw 的 `transcript_events` 若同时缺少正文和压缩载荷，投影会跳过该无载荷行并继续处理可解码事件；投影版本变化会触发 OpenClaw 缓存重建。
 
 只有 `status: confirmed` 加本次回执的统计值才能证明本轮确认完成。`already_running`、
 `failed`、`unconfirmed` 和 `incomplete_receipt` 都不等于提交成功。stable mirror 告警不会
@@ -221,10 +222,10 @@ agent-session-vault archive content-status --json
 不会加入 Tokscale projection。它们满足冷度、深度归档和恢复校验后可以独立裁剪；裁剪前后
 Tokscale dry-run 必须保持一致。
 
-构建 snapshot 时，发现的 Codex 文件先在临时私密 capture 中固定 inode 再计算哈希和解析，随后写入
-独立 staging payload 副本并立即释放临时硬链接，确保本机源文件的 `st_nlink` 不被长期占用。
-capture 优先使用硬链接，跨文件系统时退回打开文件句柄复制，不创建符号链接。若移动恰好发生在固定
-引用之前，只查找归档目录中同名的精确文件，并记录 `relocated-during-capture` 警告。
+构建 snapshot 时，流程通过打开的文件句柄复制每个 Codex 文件，以打开时读到的大小为上限。计算哈希、
+解析和暂存都使用同一份私有副本。复制期间检测到变化时记录 `unstable` 警告。Codex 将会话从
+`sessions` 移到 `archived_sessions` 后，已有副本仍可继续使用。若移动发生在打开文件之前，
+只查找归档目录中同名的精确文件，并记录 `relocated-during-capture` 警告。
 
 snapshot 构建、发布、深检、state 或 receipt 写入失败均返回结构化终态 JSON（含 `status: "failed"`、
 失败阶段 `reason`、`error` 和精确 `staging_root`）及非零退出码。已有 cycle staging 不会被覆盖。
@@ -325,7 +326,8 @@ inventory 只测量完整成果/会话/运行批次；用本轮时间滚动减 3
 创建时间。近期根目录直接保留，避免因旧依赖包而遍历和裁掉近期工作。范围仅含 visualizations、
 generated_images、独立恢复/备份历史、RedCube workspaces、automation 历史批次、旧 standalone
 release 与 marketplace `.staging` 子批次；数据库、live sessions、统计输入和当前控制面不进入范围。
-所有类别（包括无候选）都有摘要。清单不跟随链接，跨卷、特殊文件和活动锁材料保留。
+所有类别（包括无候选）都有摘要。清单不跟随链接。若 RedCube 工作区根通过链接访问，记录为保留，
+并继续清点其他类别。跨卷、特殊文件和活动锁材料保留。
 
 AI 依据完成记录、当前指针、进程和当前工作判断材料用途，在同一本轮目录写入 decisions；
 格式见 [`config/codex-cold-decisions.example.json`](../../config/codex-cold-decisions.example.json)。

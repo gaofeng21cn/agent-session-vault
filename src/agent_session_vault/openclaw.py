@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 
 
-OPENCLAW_PROJECTION_VERSION = 1
+OPENCLAW_PROJECTION_VERSION = 2
 
 
 def openclaw_decompress(payload: bytes, expected_size: int | None = None) -> bytes:
@@ -135,6 +135,11 @@ def openclaw_prepare_sqlite(source: Path, destination: Path) -> None:
                     f"SELECT session_id, seq, event_json, created_at, {blobs} FROM transcript_events ORDER BY session_id,seq"
                 ):
                     if text is None:
+                        if blob is None:
+                            # Some OpenClaw rows retain only metadata and the
+                            # decoded length after their event payload is gone.
+                            # They cannot contribute an analytics event.
+                            continue
                         text = openclaw_decompress(blob, size).decode("utf-8")
                     add(sid, seq, json.loads(text), created_at)
             for table in ("session_transcript_archives", "session_transcript_cold_archives"):

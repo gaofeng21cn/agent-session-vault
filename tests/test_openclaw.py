@@ -112,6 +112,22 @@ def test_sqlite_wal_compression_archives_privacy_and_history(tmp_path):
         assert {row.get("id") for row in _rows(destination)} == {None, "a1", "a2", "archived", "cold", "new"}
 
 
+def test_sqlite_skips_transcript_rows_without_a_payload(tmp_path):
+    source = tmp_path / "live.sqlite"
+    destination = tmp_path / "cache" / "openclaw-agent.sqlite"
+    with _database(source) as connection:
+        connection.execute(
+            "INSERT INTO transcript_events VALUES(?,?,?,?,?,?)",
+            ("session-a", 1, None, 1791331200001, None, 168),
+        )
+        _insert(connection, 2, _event("available"), True)
+        connection.commit()
+
+        openclaw_prepare_sqlite(source, destination)
+
+        assert {row.get("id") for row in _rows(destination)} == {"available"}
+
+
 @pytest.mark.parametrize("suffix", [".zst", ".gz", ""])
 def test_archives_decode_and_remote_projector_matches_local(tmp_path, suffix):
     source = tmp_path / f"session-a.jsonl.deleted.2026-10-07{suffix}"

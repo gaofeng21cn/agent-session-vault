@@ -264,7 +264,7 @@ def test_catalog_and_staging_restore_round_trip_selected_session(tmp_path: Path)
     assert "session-one" in restored_files[0].read_text(encoding="utf-8")
 
 
-def test_snapshot_preserves_session_moved_after_scan(tmp_path: Path, monkeypatch) -> None:
+def test_snapshot_preserves_session_moved_and_appended_after_scan(tmp_path: Path, monkeypatch) -> None:
     config_path, source, _ = _config(tmp_path)
     config = load_config(config_path)
     live = source / "sessions/2026/08/19/one.jsonl"
@@ -274,8 +274,12 @@ def test_snapshot_preserves_session_moved_after_scan(tmp_path: Path, monkeypatch
     init_backend(config)
     real_materialize = archive_ops._materialize_staged_payload
 
+    appended = b'{"type":"event","timestamp":"2026-08-19T01:00:00Z"}\n'
+
     def move_before_materialize(capture_root, payload_root, members):
         live.rename(archived)
+        with archived.open("ab") as output:
+            output.write(appended)
         return real_materialize(capture_root, payload_root, members)
 
     monkeypatch.setattr(archive_ops, "_materialize_staged_payload", move_before_materialize)
@@ -284,7 +288,7 @@ def test_snapshot_preserves_session_moved_after_scan(tmp_path: Path, monkeypatch
     assert result.status == "verified"
     assert result.staging_cleanup == "removed"
     assert not live.exists()
-    assert archived.read_bytes() == content
+    assert archived.read_bytes() == content + appended
     destination = tmp_path / "restore"
     plan = build_restore_plan(config, destination=destination, session_id="session-one")
     assert restore_plan(config, plan)["status"] == "verified"
@@ -315,22 +319,6 @@ def test_snapshot_captures_session_archived_during_discovery(tmp_path: Path, mon
     assert {record.session_id for record in built.manifests[0].files} == {"session-one"}
     publish_snapshot(config, built.staging_root)
     assert verify_snapshot(config, built.snapshots[0].snapshot_id, deep=True)["status"] == "verified"
-
-
-def test_snapshot_capture_copies_when_hardlinks_are_unavailable(tmp_path: Path, monkeypatch) -> None:
-    import errno
-
-    config_path, source, _ = _config(tmp_path)
-    config = load_config(config_path)
-    _write_session(source / "archived_sessions/one.jsonl", "session-one", "conversation")
-    init_backend(config)
-
-    def no_hardlinks(*args, **kwargs):
-        raise OSError(errno.EXDEV, "cross-device link")
-
-    monkeypatch.setattr(os, "link", no_hardlinks)
-    result = archive_cycle(config, machine_id="machine-test", due_only=False)
-    assert result.status == "verified"
 
 
 def test_snapshot_capture_rejects_symlink_replacement(tmp_path: Path, monkeypatch) -> None:
