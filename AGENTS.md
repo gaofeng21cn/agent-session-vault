@@ -43,8 +43,8 @@ and artifact-transport control plane.
 
 - Default validation: `python3 -m pytest`.
 - Run `ruff check .` for Python changes.
-- For documentation changes, also verify CLI help, local links, retired-term
-  absence, bilingual contract parity, and `git diff --check`.
+- For documentation changes, also verify CLI help, local links, bilingual
+  contract parity, and `git diff --check`.
 
 <!-- CODEGRAPH_START -->
 ## CodeGraph
