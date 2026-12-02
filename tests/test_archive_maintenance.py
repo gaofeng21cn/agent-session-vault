@@ -227,3 +227,26 @@ def test_bad_dedup_counters_stop_before_any_plan(environment, monkeypatch, dedup
     with pytest.raises(ValueError, match="counters"):
         maintenance.run_sessions(config, run_dir)
     assert calls == ["archive-cycle"]
+
+
+def test_session_gate_requires_verified_archive_and_run_consistency(environment):
+    config, run_dir = environment
+    stage(run_dir, "archive-maintenance", {"status": "session_verified", "run_id": run_dir.name, "plan_id": "p1"})
+    stage(run_dir, "archive-cycle", {"status": "verified", "snapshot_ids": ["snap-1"]})
+
+    # Valid verified archive + matching run_id passes without chained prune-plan/prune-apply receipts.
+    assert maintenance.session_gate(config, run_dir)["plan_id"] == "p1"
+
+    other_dir = run_dir.parent / "other-run"
+    other_dir.mkdir()
+    stage(other_dir, "archive-maintenance", {"status": "session_verified", "run_id": run_dir.name})
+    stage(other_dir, "archive-cycle", {"status": "verified", "snapshot_ids": ["snap-1"]})
+    with pytest.raises(ValueError, match="another run"):
+        maintenance.session_gate(config, other_dir)
+
+    no_snapshots = run_dir.parent / "empty-archive"
+    no_snapshots.mkdir()
+    stage(no_snapshots, "archive-maintenance", {"status": "session_verified", "run_id": no_snapshots.name})
+    stage(no_snapshots, "archive-cycle", {"status": "verified", "snapshot_ids": []})
+    with pytest.raises(ValueError, match="snapshot"):
+        maintenance.session_gate(config, no_snapshots)

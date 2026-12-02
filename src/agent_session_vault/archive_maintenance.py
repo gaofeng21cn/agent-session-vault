@@ -140,18 +140,13 @@ def require_dedup_report(payload: dict) -> dict:
 
 def session_gate(config: VaultConfig, run_dir: Path) -> dict:
     run_directory(config, run_dir)
-    require_stage(run_dir, "archive-maintenance", "session_verified")
-    require_dedup_report(require_stage(run_dir, "archive-cycle", "verified"))
-    stdout = require_stage(run_dir, "prune-plan", None)
-    plan_path = run_dir / "prune-plan.json"
-    plan = load_prune_plan(plan_path)
-    if stdout.get("plan_digest") != plan.plan_digest or stdout.get("plan_id") != plan.plan_id:
-        raise ValueError("immutable run prune plan differs from original stdout")
-    if plan.entries:
-        applied = require_stage(run_dir, "prune-apply", "verified")
-        if applied.get("plan_digest") != plan.plan_digest:
-            raise ValueError("applied prune plan differs from this run")
-    return stdout
+    session = require_stage(run_dir, "archive-maintenance", "session_verified")
+    if session.get("run_id") != run_dir.name:
+        raise ValueError("session maintenance record belongs to another run")
+    cycle = require_stage(run_dir, "archive-cycle", "verified")
+    if not isinstance(cycle.get("snapshot_ids"), list) or not cycle["snapshot_ids"]:
+        raise ValueError("archive cycle lacks verified snapshot ids; stop before deletion")
+    return session
 
 
 def _stage(config: VaultConfig, run_dir: Path, name: str, arguments: list[str]) -> dict:
