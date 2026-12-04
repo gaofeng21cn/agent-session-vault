@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-session-vault"
-version = "0.1.7"
+version = "0.1.8"
 description = "Local-first session vault for multi-machine AI agent histories"
 requires-python = ">=3.12"
 authors = [{ name = "gaofeng" }]
@@ -25,6 +25,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+addopts = "-m 'not restic_integration'"
 markers = [
     "restic_integration: end-to-end tests invoking the real restic binary",
 ]

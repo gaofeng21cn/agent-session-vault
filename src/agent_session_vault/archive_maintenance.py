@@ -89,14 +89,25 @@ def stage_status(run_dir: Path, name: str) -> dict:
     if pid_path.exists():
         pid = int(pid_path.read_text().strip())
         result["runner_pid"] = pid
-        process = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "stat=", "-o", "command="],
-                                 capture_output=True, text=True, timeout=5)
-        line = process.stdout.strip()
-        command = record.get("command", [])
-        if (process.returncode == 0 and line and not line.split()[0].startswith("Z")
-                and command and Path(str(command[0])).name in line
-                and all(str(arg) in line for arg in command[1:])):
-            result["status"] = "running"
+        try:
+            process = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "stat=", "-o", "command="],
+                                     capture_output=True, text=True, timeout=5)
+            line = process.stdout.strip()
+            command = record.get("command", [])
+            if (process.returncode == 0 and line and not line.split()[0].startswith("Z")
+                    and command and Path(str(command[0])).name in line
+                    and all(str(arg) in line for arg in command[1:])):
+                result["status"] = "running"
+        except PermissionError:
+            try:
+                os.kill(pid, 0)
+                if not Path(str(base) + ".exit_code").exists():
+                    result["status"] = "running"
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                if not Path(str(base) + ".exit_code").exists():
+                    result["status"] = "running"
     exit_path = Path(str(base) + ".exit_code")
     if exit_path.exists():
         result["exit_code"] = int(exit_path.read_text().strip())

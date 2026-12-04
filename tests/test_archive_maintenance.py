@@ -142,14 +142,14 @@ def test_detached_launcher_returns_early_runs_once_and_records_actual_exit(tmp_p
     launcher = Path(__file__).resolve().parents[1] / "scripts/run_detached.py"
     run_dir = tmp_path / "detached"
     marker = tmp_path / "calls"
-    program = f"import time,json; from pathlib import Path; Path({str(marker)!r}).open('a').write('once\\n'); time.sleep(0.5); print(json.dumps({{'status':'test'}})); raise SystemExit(7)"
+    program = f"import time,json; from pathlib import Path; Path({str(marker)!r}).open('a').write('once\\n'); time.sleep(0.12); print(json.dumps({{'status':'test'}})); raise SystemExit(7)"
     command = [sys.executable, str(launcher), "--log-dir", str(run_dir), "--name", "child", "--", sys.executable, "-c", program]
     launch = subprocess.run(command, capture_output=True, text=True, timeout=5)
     assert launch.returncode == 0 and json.loads(launch.stdout)["status"] == "started"
     assert not (run_dir / "child.exit_code").exists()
     deadline = time.monotonic() + 5
     while not (run_dir / "child.exit_code").exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
+        time.sleep(0.02)
     assert (run_dir / "child.exit_code").read_text().strip() == "7"
     duplicate = subprocess.run(command, capture_output=True, text=True, timeout=5)
     assert duplicate.returncode == 75
