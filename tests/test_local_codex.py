@@ -1,6 +1,7 @@
 import gzip
 import json
 from pathlib import Path
+import subprocess
 
 from agent_session_vault.config import load_config
 from agent_session_vault.local_codex import sync_local_codex_sources
@@ -17,6 +18,18 @@ def _write_jsonl_gz(path: Path, lines: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(path, "wt", encoding="utf-8") as handle:
         handle.write("\n".join(json.dumps(line) for line in lines) + "\n")
+
+
+def _write_jsonl_zst(path: Path, lines: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(
+        subprocess.run(
+            ["zstd", "-q", "-c"],
+            input=("\n".join(json.dumps(line) for line in lines) + "\n").encode(),
+            capture_output=True,
+            check=True,
+        ).stdout
+    )
 
 
 def _config(tmp_path: Path) -> Path:
@@ -94,6 +107,25 @@ def test_sync_local_codex_sources_projects_live_and_cold_archived_sessions(tmp_p
     assert second.files_written == 0
     assert second.files_skipped == 1
     assert len(sorted(stable_root.rglob("*.jsonl"))) == 2
+
+
+def test_local_codex_sync_normalizes_gzip_and_zstd_names(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for name, writer in (
+        ("cold-gzip.jsonl.gz", _write_jsonl_gz),
+        ("cold-zstd.jsonl.zst", _write_jsonl_zst),
+    ):
+        writer(
+            home / ".codex" / "archived_sessions" / name,
+            [{"type": "event_msg", "payload": {"type": "token_count", "total_tokens": 1}}],
+        )
+    config = load_config(_config(tmp_path))
+    result = sync_local_codex_sources(config, sources=[home / ".codex"], namespace="archive")
+
+    assert result.files_seen == 2
+    assert result.files_written == 2
+    projected = sorted((tmp_path / "extras" / "archive" / "codex").rglob("*.jsonl"))
+    assert [path.name for path in projected] == ["cold-gzip.jsonl", "cold-zstd.jsonl"]
 
 
 def test_discover_runtime_roots_finds_ds_codex_homes_and_cold_archive(tmp_path: Path) -> None:

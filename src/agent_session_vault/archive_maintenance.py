@@ -157,6 +157,7 @@ def session_gate(config: VaultConfig, run_dir: Path) -> dict:
     cycle = require_stage(run_dir, "archive-cycle", "verified")
     if not isinstance(cycle.get("snapshot_ids"), list) or not cycle["snapshot_ids"]:
         raise ValueError("archive cycle lacks verified snapshot ids; stop before deletion")
+    require_dedup_report(cycle)
     return session
 
 

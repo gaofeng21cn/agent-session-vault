@@ -63,9 +63,10 @@ def _root_id(root_home: Path) -> str:
     return f"{_sanitize_slug(root_home.name)}-{digest}"
 
 
-def _strip_gzip_suffix(path: Path) -> Path:
-    if path.name.endswith(".jsonl.gz"):
-        return path.with_name(path.name[:-3])
+def _strip_compression_suffix(path: Path) -> Path:
+    for suffix in (".gz", ".zst"):
+        if path.name.endswith(f".jsonl{suffix}"):
+            return path.with_name(path.name[: -len(suffix)])
     return path
 
 
@@ -145,11 +146,11 @@ def discover_local_codex_session_roots(source: Path) -> list[_SessionRoot]:
 
 def _iter_session_files(session_root: _SessionRoot) -> list[_SessionFile]:
     files: dict[Path, _SessionFile] = {}
-    for pattern in ("*.jsonl", "*.jsonl.gz"):
+    for pattern in ("*.jsonl", "*.jsonl.gz", "*.jsonl.zst"):
         for path in sorted(session_root.session_root.rglob(pattern)):
             if path.name.endswith(".jsonl.index.json"):
                 continue
-            rel = _strip_gzip_suffix(path).relative_to(session_root.session_root)
+            rel = _strip_compression_suffix(path).relative_to(session_root.session_root)
             files[path.resolve()] = _SessionFile(path.resolve(), session_root, rel)
 
     for index_path in sorted(session_root.session_root.rglob("*.jsonl.index.json")):
@@ -158,9 +159,9 @@ def _iter_session_files(session_root: _SessionRoot) -> list[_SessionFile]:
             continue
         archive_path = archive_path.resolve()
         try:
-            rel = _strip_gzip_suffix(archive_path).relative_to(session_root.session_root)
+            rel = _strip_compression_suffix(archive_path).relative_to(session_root.session_root)
         except ValueError:
-            rel = _strip_gzip_suffix(index_path).relative_to(session_root.session_root)
+            rel = _strip_compression_suffix(index_path).relative_to(session_root.session_root)
         if rel.name.endswith(".index.json"):
             rel = rel.with_name(rel.name[: -len(".index.json")])
         files.setdefault(archive_path, _SessionFile(archive_path, session_root, rel))

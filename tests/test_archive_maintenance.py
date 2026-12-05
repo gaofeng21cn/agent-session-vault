@@ -232,7 +232,7 @@ def test_bad_dedup_counters_stop_before_any_plan(environment, monkeypatch, dedup
 def test_session_gate_requires_verified_archive_and_run_consistency(environment):
     config, run_dir = environment
     stage(run_dir, "archive-maintenance", {"status": "session_verified", "run_id": run_dir.name, "plan_id": "p1"})
-    stage(run_dir, "archive-cycle", {"status": "verified", "snapshot_ids": ["snap-1"]})
+    stage(run_dir, "archive-cycle", {"status": "verified", "snapshot_ids": ["snap-1"], "dedup": zero_dedup()})
 
     # Valid verified archive + matching run_id passes without chained prune-plan/prune-apply receipts.
     assert maintenance.session_gate(config, run_dir)["plan_id"] == "p1"
@@ -240,13 +240,31 @@ def test_session_gate_requires_verified_archive_and_run_consistency(environment)
     other_dir = run_dir.parent / "other-run"
     other_dir.mkdir()
     stage(other_dir, "archive-maintenance", {"status": "session_verified", "run_id": run_dir.name})
-    stage(other_dir, "archive-cycle", {"status": "verified", "snapshot_ids": ["snap-1"]})
+    stage(other_dir, "archive-cycle", {"status": "verified", "snapshot_ids": ["snap-1"], "dedup": zero_dedup()})
     with pytest.raises(ValueError, match="another run"):
         maintenance.session_gate(config, other_dir)
 
     no_snapshots = run_dir.parent / "empty-archive"
     no_snapshots.mkdir()
     stage(no_snapshots, "archive-maintenance", {"status": "session_verified", "run_id": no_snapshots.name})
-    stage(no_snapshots, "archive-cycle", {"status": "verified", "snapshot_ids": []})
+    stage(no_snapshots, "archive-cycle", {"status": "verified", "snapshot_ids": [], "dedup": zero_dedup()})
     with pytest.raises(ValueError, match="snapshot"):
         maintenance.session_gate(config, no_snapshots)
+
+
+def test_session_gate_rejects_missing_or_inconsistent_dedup_counters(environment):
+    config, run_dir = environment
+    stage(run_dir, "archive-maintenance", {"status": "session_verified", "run_id": run_dir.name})
+    stage(run_dir, "archive-cycle", {"status": "verified", "snapshot_ids": ["snap-1"]})
+    with pytest.raises(ValueError, match="content-reuse counters"):
+        maintenance.session_gate(config, run_dir)
+
+    invalid = zero_dedup()
+    invalid["files_seen"] = 1
+    stage_path = run_dir / "archive-cycle.stdout.json"
+    stage_path.write_text(
+        json.dumps({"status": "verified", "snapshot_ids": ["snap-1"], "dedup": invalid}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="inconsistent"):
+        maintenance.session_gate(config, run_dir)

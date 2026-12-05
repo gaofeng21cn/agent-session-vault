@@ -78,6 +78,32 @@ def rebuild_catalog(backend: ResticArchiveBackend, machine_id: str | None = None
     return count
 
 
+def prune_orphaned_catalog_segments(backend: ResticArchiveBackend) -> int:
+    """Remove catalog segments whose published snapshot no longer exists."""
+    active_snapshot_ids = {path.name for path in backend.iter_snapshot_dirs()}
+    repo = backend.restic()
+    for snapshot in repo.snapshots(tags=("vault:archive",)):
+        for tag in snapshot.tags:
+            if not tag.startswith("snapshot:"):
+                continue
+            snapshot_id = tag.removeprefix("snapshot:")
+            if snapshot_id:
+                active_snapshot_ids.add(snapshot_id)
+
+    root = backend.root / "catalog" / "segments"
+    if not root.is_dir():
+        return 0
+    pruned = 0
+    for segment in sorted(root.rglob("*.json"), key=str):
+        if segment.is_symlink() or not segment.is_file():
+            continue
+        if segment.stem in active_snapshot_ids:
+            continue
+        segment.unlink()
+        pruned += 1
+    return pruned
+
+
 def _parse_time(value: str | None) -> datetime | None:
     if not value:
         return None

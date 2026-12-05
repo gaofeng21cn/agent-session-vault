@@ -195,6 +195,79 @@ def test_codex_snapshot_publish_and_deep_verify_reuses_unchanged_objects(tmp_pat
     assert len(list((backend / "repo" / "data").iterdir())) == 3
 
 
+def test_snapshot_capture_uses_same_filesystem_hardlinks_and_preserves_plaintext(tmp_path: Path, monkeypatch) -> None:
+    config_path, source, _ = _config(tmp_path)
+    config = load_config(config_path)
+    session = source / "sessions" / "2026" / "08" / "19" / "one.jsonl"
+    content = b'{"private":"retain exact bytes"}\n' + bytes(range(256))
+    session.write_bytes(content)
+    init_backend(config)
+    real_link = archive_ops.os.link
+    linked: list[tuple[Path, Path]] = []
+
+    def record_link(source_path, destination_path, *args, **kwargs):
+        linked.append((Path(source_path), Path(destination_path)))
+        return real_link(source_path, destination_path, *args, **kwargs)
+
+    monkeypatch.setattr(archive_ops.os, "link", record_link)
+    built = build_snapshot(config, machine_id="machine-test")
+
+    assert linked
+    assert all(source_path.is_relative_to(built.staging_root / "_capture") for source_path, _ in linked)
+    assert all(destination_path.is_relative_to(built.staging_root) for _, destination_path in linked)
+    linked_names = [(source_path.name, destination_path.name) for source_path, destination_path in linked]
+    assert linked_names == [("one.jsonl", "one.jsonl")]
+    assert not (built.staging_root / "_capture").exists()
+    source_dir = built.staging_root / built.snapshots[0].source.source_id
+    payload_root = Path(json.loads((source_dir / "stage.json").read_text(encoding="utf-8"))["payload_root"])
+    payload = payload_root / built.manifests[0].files[0].member
+    assert payload.read_bytes() == content
+
+
+def test_materialize_staged_payload_unlinks_target_before_hardlink(tmp_path: Path) -> None:
+    capture = tmp_path / "capture"
+    payload = tmp_path / "payload"
+    source = capture / "session.jsonl"
+    target = payload / "session.jsonl"
+    source.parent.mkdir()
+    target.parent.mkdir()
+    source.write_text("new\n", encoding="utf-8")
+    target.write_text("old\n", encoding="utf-8")
+
+    archive_ops._materialize_staged_payload(capture, payload, ["session.jsonl"])
+
+    assert target.read_text(encoding="utf-8") == "new\n"
+    assert os.stat(source).st_ino == os.stat(target).st_ino
+
+
+def test_compact_archive_prunes_only_orphaned_catalog_segments(tmp_path: Path) -> None:
+    from tests.test_archive_compact import _setup as setup_archive
+    from agent_session_vault.archive_compact import compact_archive
+
+    _, config, source = setup_archive(tmp_path)
+    _write_session(source / "archived_sessions" / "a.jsonl", "s-a", "alpha")
+    init_backend(config)
+    assert archive_cycle(config, machine_id="machine-1", due_only=False).status == "verified"
+    _write_session(source / "archived_sessions" / "b.jsonl", "s-b", "beta")
+    assert archive_cycle(config, machine_id="machine-1", due_only=False).status == "verified"
+
+    backend = archive_ops.archive_backend(config)
+    backend_dir = backend.root / "catalog" / "segments" / "machine-1"
+    orphan = backend_dir / f"snap-orphan-{os.getpid()}.json"
+    orphan.write_text("{}\n", encoding="utf-8")
+    active = {path.name for path in backend.iter_snapshot_dirs()}
+    dry = compact_archive(config, keep_last=1, dry_run=True, machine_id="machine-1")
+    assert dry["catalog_segments_pruned"] == 0
+    assert orphan.is_file()
+
+    applied = compact_archive(config, keep_last=1, dry_run=False, verify=False, machine_id="machine-1")
+    current = {path.name for path in backend.iter_snapshot_dirs()}
+    assert applied["catalog_segments_pruned"] == 1
+    assert not orphan.exists()
+    assert all(not (backend_dir / f"{snapshot_id}.json").exists() for snapshot_id in active - current)
+    assert len(list(backend_dir.glob("*.json"))) == len(current)
+
+
 def test_codex_snapshot_includes_and_parses_zstd_session(tmp_path: Path) -> None:
     config_path, source, _ = _config(tmp_path)
     config = load_config(config_path)

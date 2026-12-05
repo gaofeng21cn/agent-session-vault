@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import gzip
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -124,6 +126,60 @@ def test_remote_codex_projector_matches_local_bytes(tmp_path: Path) -> None:
 
     assert remote_destination.read_bytes() == local_destination.read_bytes()
     assert remote_result["token_events"] == 1
+
+
+def test_codex_projector_reads_gzip_and_zstd_sessions(tmp_path: Path) -> None:
+    if shutil.which("zstd") is None:
+        raise AssertionError("zstd is required by the projection runtime")
+    content = "\n".join(json.dumps(item) for item in _codex_fixture()) + "\n"
+    gzip_path = tmp_path / "gzip.jsonl.gz"
+    gzip_path.write_bytes(gzip.compress(content.encode("utf-8")))
+    zstd_path = tmp_path / "zstd.jsonl.zst"
+    zstd_path.write_bytes(
+        subprocess.run(["zstd", "-q", "-c"], input=content.encode(), capture_output=True, check=True).stdout
+    )
+    outputs = []
+    for source in (gzip_path, zstd_path):
+        destination = tmp_path / f"{source.name}.jsonl"
+        build_codex_projection_file(source, destination)
+        outputs.append(destination.read_bytes())
+
+    assert outputs[0] == outputs[1]
+    assert b"drop-" not in outputs[0]
+
+
+def test_whole_projection_import_hardlinks_raw_files_and_cleans_extract(tmp_path: Path) -> None:
+    source_home = tmp_path / "source-home"
+    config = load_config(_config(tmp_path, tmp_path / "target-home"))
+    for name, compressor in (
+        ("session-a.jsonl.gz", gzip.compress),
+        (
+            "session-b.jsonl.zst",
+            lambda data: subprocess.run(
+                ["zstd", "-q", "-c"], input=data, capture_output=True, check=True
+            ).stdout,
+        ),
+    ):
+        source = source_home / ".codex" / "sessions" / name
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(compressor(b'{"type":"event_msg","payload":{"type":"token_count","total":1}}\n'))
+    script, _ = fleet_projection_request("node-a", snapshot_id="compressed-001")
+    run = subprocess.run(
+        [sys.executable, "-"],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=True,
+        env={**os.environ, "HOME": str(source_home)},
+    )
+    payload = json.loads(run.stdout)
+    imported = import_machine_projection(config, "node-a", Path(payload["bundle_dir"]))
+
+    assert imported.mode == "projection_full"
+    projected = sorted((config.paths.import_root / "node-a" / ".raw" / "codex").rglob("*.jsonl"))
+    assert [path.name for path in projected] == ["session-a.jsonl", "session-b.jsonl"]
+    assert all(not path.name.endswith((".gz", ".zst")) for path in projected)
+    assert not list((config.paths.import_root / "node-a").glob(".extract-*"))
 
 
 def _config(tmp_path: Path, home: Path) -> Path:

@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 import uuid
 
 from .archive import sha256_file
@@ -231,7 +230,11 @@ def _materialize_staged_payload(
         source_file = capture_root / Path(member)
         destination_file = payload_root / Path(member)
         destination_file.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_file, destination_file)
+        destination_file.unlink(missing_ok=True)
+        try:
+            os.link(source_file, destination_file)
+        except OSError:
+            shutil.copy2(source_file, destination_file)
 
 
 def build_snapshot(
@@ -254,8 +257,10 @@ def build_snapshot(
 
     snapshots: list[ArchiveSnapshot] = []
     manifests: list[ArchiveManifest] = []
-    with tempfile.TemporaryDirectory(prefix="asv-capture-") as temp_capture:
-        scan = scan_codex_sources(config, machine_id=machine_id, capture_root=Path(temp_capture))
+    capture_root = cycle_staging_root / "_capture"
+    capture_root.mkdir()
+    try:
+        scan = scan_codex_sources(config, machine_id=machine_id, capture_root=capture_root)
 
         for scanned in scan.sources:
             previous_published = latest_by_source.get((scan.machine_id, scanned.source.source_id))
@@ -324,6 +329,8 @@ def build_snapshot(
             )
             snapshots.append(snapshot)
             manifests.append(manifest)
+    finally:
+        shutil.rmtree(capture_root, ignore_errors=True)
 
     dedup = _compute_dedup_counters(manifests, historical_contents)
     _write_json(

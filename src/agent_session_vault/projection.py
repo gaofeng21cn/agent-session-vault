@@ -3,9 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import base64
+from contextlib import closing, contextmanager
 import gzip
 import hashlib
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -29,7 +31,7 @@ from .antigravity import (
 )
 from .openclaw import (
     OPENCLAW_PROJECTION_VERSION, openclaw_projection_files, openclaw_project_record,
-    openclaw_is_codex_rollout, openclaw_read_text,
+    openclaw_decompress, openclaw_is_codex_rollout, openclaw_read_text,
 )
 from .archive import _sha256_file
 from .config import VaultConfig
@@ -130,9 +132,34 @@ def _copy_tree(source_root: Path, dest_root: Path) -> int:
         rel = item.relative_to(source_root)
         dest = dest_root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, dest)
+        _link_or_copy_file(item, dest)
         copied += 1
     return copied
+
+
+def _link_or_copy_file(source: Path, destination: Path) -> None:
+    destination.unlink(missing_ok=True)
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
+
+
+def _strip_codex_compression_suffix(path: Path) -> Path:
+    for suffix in (".gz", ".zst"):
+        if path.name.endswith(f".jsonl{suffix}"):
+            return path.with_name(path.name[: -len(suffix)])
+    return path
+
+
+def _iter_codex_session_files(root: Path) -> list[Path]:
+    files = {
+        path
+        for pattern in ("*.jsonl", "*.jsonl.gz", "*.jsonl.zst")
+        for path in root.rglob(pattern)
+        if path.is_file() and not path.name.endswith(".jsonl.index.json")
+    }
+    return sorted(files)
 
 
 def _selected_fields(value: dict, names: tuple[str, ...]) -> dict:
@@ -195,10 +222,35 @@ def _project_codex_record(obj: dict) -> dict:
     return projected
 
 
+@contextmanager
 def _open_codex_session_text(path: Path):
     if path.name.endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
-    return path.open("r", encoding="utf-8", errors="replace")
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as handle:
+            yield handle
+        return
+    if path.name.endswith(".zst"):
+        if shutil.which("zstd"):
+            process = subprocess.Popen(
+                ["zstd", "-dq", "-c", "--", str(path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert process.stdout is not None
+            handle = io.TextIOWrapper(process.stdout, encoding="utf-8", errors="replace")
+            try:
+                yield handle
+            finally:
+                handle.close()
+                stderr = process.stderr.read().decode("utf-8", errors="replace") if process.stderr else ""
+                returncode = process.wait()
+                if returncode != 0:
+                    raise subprocess.CalledProcessError(returncode, process.args, stderr=stderr)
+            return
+        with io.StringIO(openclaw_decompress(path.read_bytes()).decode("utf-8", errors="replace")) as handle:
+            yield handle
+        return
+    with path.open("r", encoding="utf-8", errors="replace") as handle:
+        yield handle
 
 
 def build_codex_projection_file(source_path: Path, dest_path: Path) -> dict[str, int]:
@@ -252,7 +304,7 @@ def _build_openclaw_projection_file(source_path: Path, dest_path: Path) -> dict[
             if not raw.strip():
                 continue
             obj = json.loads(raw)
-            dst.write(json.dumps(_project_openclaw_record(obj), ensure_ascii=False, separators=(",", ":")))
+            dst.write(json.dumps(openclaw_project_record(obj), ensure_ascii=False, separators=(",", ":")))
             dst.write("\n")
     return {"source_bytes": source_path.stat().st_size, "dest_bytes": dest_path.stat().st_size}
 
@@ -326,10 +378,10 @@ def _prepare_zcode_usage_projection(config: VaultConfig) -> str:
     snapshot.parent.mkdir(parents=True, exist_ok=True)
     snapshot.unlink(missing_ok=True)
     try:
-        source_uri = f"file:{source_db}?mode=ro"
-        with sqlite3.connect(source_uri, uri=True) as source, sqlite3.connect(snapshot) as target:
+        source_uri = source_db.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(source_uri, uri=True)) as source, closing(sqlite3.connect(snapshot)) as target:
             source.backup(target)
-        with sqlite3.connect(snapshot) as connection:
+        with closing(sqlite3.connect(snapshot)) as connection:
             rows = connection.execute(
                 "SELECT id, session_id, model_id, started_at, "
                 "input_tokens, output_tokens, reasoning_tokens, "
@@ -439,12 +491,14 @@ def _iter_local_projection_files(root: DiscoveredRoot, cache_root: Path, dry_run
         if (root.source_path / "archived_sessions").is_dir():
             source_shapes.append(("archived_sessions", root.source_path / "archived_sessions"))
         for bucket, source_root in source_shapes:
-            for source_path in sorted(source_root.rglob("*.jsonl")):
+            for source_path in _iter_codex_session_files(source_root):
                 files.append(
                     _LocalProjectionFile(
                         client="codex",
                         source_path=source_path,
-                        relative_destination=Path("codex") / bucket / root.root_id / source_path.relative_to(source_root),
+                        relative_destination=Path("codex") / bucket / root.root_id / _strip_codex_compression_suffix(
+                            source_path.relative_to(source_root)
+                        ),
                     )
                 )
         return files
@@ -747,63 +801,65 @@ def import_machine_projection(
     resolved_import_name = import_name or machine_name
     machine_root = config.paths.import_root / resolved_import_name
     raw_root = machine_root / ".raw"
-    extract_root = bundle_dir / ".extract"
+    machine_root.mkdir(parents=True, exist_ok=True)
+    extract_root = machine_root / f".extract-{os.getpid()}"
     if extract_root.exists():
         shutil.rmtree(extract_root)
     extract_root.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["bsdtar", "-xf", str(bundle_path), "-C", str(extract_root)], check=True)
+    try:
+        subprocess.run(["bsdtar", "-xf", str(bundle_path), "-C", str(extract_root)], check=True)
 
-    mode = str(payload.get("mode") or "projection_full")
-    if mode == "projection_full":
-        for client in LOCAL_HOME_CLIENTS:
-            if (extract_root / client).is_dir():
-                # Keep the imported `.raw` tree append-only so Tokscale can
-                # continue submitting historical usage after upstream cleanup.
-                _copy_tree(extract_root / client, raw_root / client)
-    elif mode == "projection_delta":
-        expected_base_snapshot_id = payload.get("base_snapshot_id")
-        current_snapshot_id = _load_current_snapshot_id(machine_root)
-        if current_snapshot_id != expected_base_snapshot_id:
-            raise ValueError(
-                f"base snapshot mismatch: expected {expected_base_snapshot_id}, got {current_snapshot_id}"
-            )
-        changed_files = payload.get("changed_files")
-        deleted_files = payload.get("deleted_files")
-        if not isinstance(changed_files, list) or not isinstance(deleted_files, list):
-            raise ValueError(f"invalid delta manifest in {manifest_path}")
-        for rel in changed_files:
-            if not isinstance(rel, str):
-                raise ValueError(f"invalid changed file entry in {manifest_path}: {rel!r}")
-            source_path = extract_root / Path(rel)
-            if not source_path.is_file():
-                raise FileNotFoundError(f"projection delta file missing from bundle: {source_path}")
-            dest_path = raw_root / Path(rel)
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, dest_path)
-        for rel in deleted_files:
-            if not isinstance(rel, str):
-                raise ValueError(f"invalid deleted file entry in {manifest_path}: {rel!r}")
-    else:
-        raise ValueError(f"unsupported projection bundle mode: {mode}")
+        mode = str(payload.get("mode") or "projection_full")
+        if mode == "projection_full":
+            for client in LOCAL_HOME_CLIENTS:
+                if (extract_root / client).is_dir():
+                    # Keep the imported `.raw` tree append-only so Tokscale can
+                    # continue submitting historical usage after upstream cleanup.
+                    _copy_tree(extract_root / client, raw_root / client)
+        elif mode == "projection_delta":
+            expected_base_snapshot_id = payload.get("base_snapshot_id")
+            current_snapshot_id = _load_current_snapshot_id(machine_root)
+            if current_snapshot_id != expected_base_snapshot_id:
+                raise ValueError(
+                    f"base snapshot mismatch: expected {expected_base_snapshot_id}, got {current_snapshot_id}"
+                )
+            changed_files = payload.get("changed_files")
+            deleted_files = payload.get("deleted_files")
+            if not isinstance(changed_files, list) or not isinstance(deleted_files, list):
+                raise ValueError(f"invalid delta manifest in {manifest_path}")
+            for rel in changed_files:
+                if not isinstance(rel, str):
+                    raise ValueError(f"invalid changed file entry in {manifest_path}: {rel!r}")
+                source_path = extract_root / Path(rel)
+                if not source_path.is_file():
+                    raise FileNotFoundError(f"projection delta file missing from bundle: {source_path}")
+                dest_path = raw_root / Path(rel)
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                _link_or_copy_file(source_path, dest_path)
+            for rel in deleted_files:
+                if not isinstance(rel, str):
+                    raise ValueError(f"invalid deleted file entry in {manifest_path}: {rel!r}")
+        else:
+            raise ValueError(f"unsupported projection bundle mode: {mode}")
 
-    roots_manifest_path = extract_root / PROJECTION_ROOTS_MANIFEST_NAME
-    inventory_path = extract_root / PROJECTION_INVENTORY_NAME
-    stored_roots_manifest = _projection_roots_manifest_path(machine_root)
-    stored_inventory_path = _projection_inventory_path(machine_root)
-    machine_root.mkdir(parents=True, exist_ok=True)
-    if roots_manifest_path.is_file():
-        shutil.copy2(roots_manifest_path, stored_roots_manifest)
-    if inventory_path.is_file():
-        shutil.copy2(inventory_path, stored_inventory_path)
+        roots_manifest_path = extract_root / PROJECTION_ROOTS_MANIFEST_NAME
+        inventory_path = extract_root / PROJECTION_INVENTORY_NAME
+        stored_roots_manifest = _projection_roots_manifest_path(machine_root)
+        stored_inventory_path = _projection_inventory_path(machine_root)
+        if roots_manifest_path.is_file():
+            shutil.copy2(roots_manifest_path, stored_roots_manifest)
+        if inventory_path.is_file():
+            shutil.copy2(inventory_path, stored_inventory_path)
 
-    _write_json_file(
-        _projection_state_path(machine_root),
-        {
-            "current_snapshot_id": payload.get("snapshot_id"),
-            "last_imported_at": datetime.now(UTC).isoformat(),
-        },
-    )
-    shutil.rmtree(extract_root)
+        _write_json_file(
+            _projection_state_path(machine_root),
+            {
+                "current_snapshot_id": payload.get("snapshot_id"),
+                "last_imported_at": datetime.now(UTC).isoformat(),
+            },
+        )
+    finally:
+        shutil.rmtree(extract_root, ignore_errors=True)
 
     projection_state = payload.get("projection_state")
     if not isinstance(projection_state, dict):
@@ -840,8 +896,11 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import base64
+from contextlib import closing, contextmanager
+import gzip
 import glob
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -870,25 +929,7 @@ CODEX_SYSTEM_INJECTED_PREFIXES = (
 
 # ANTIGRAVITY_REPAIR_SOURCE
 
-
-def _write_bytes_if_changed(path, payload):
-    if path.is_file() and path.read_bytes() == payload:
-        return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_bytes(payload)
-    temporary.replace(path)
-    return True
-
-
-def _zcode_usage_key(payload):
-    usage_id = payload.get("usageId")
-    if isinstance(usage_id, str) and usage_id:
-        return f"id:{usage_id}"
-    return "legacy:" + "\x1f".join(
-        str(payload.get(field) or "")
-        for field in ("sessionId", "model", "timestamp")
-    )
+# SHARED_PROJECTION_SOURCE
 
 
 def _prepare_zcode_usage_projection(source_home, state_dir):
@@ -901,10 +942,10 @@ def _prepare_zcode_usage_projection(source_home, state_dir):
     if snapshot.exists():
         snapshot.unlink()
     try:
-        source_uri = f"file:{source_db}?mode=ro"
-        with sqlite3.connect(source_uri, uri=True) as source, sqlite3.connect(snapshot) as target:
+        source_uri = source_db.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(source_uri, uri=True)) as source, closing(sqlite3.connect(snapshot)) as target:
             source.backup(target)
-        with sqlite3.connect(snapshot) as connection:
+        with closing(sqlite3.connect(snapshot)) as connection:
             rows = connection.execute(
                 "SELECT id, session_id, model_id, started_at, "
                 "input_tokens, output_tokens, reasoning_tokens, "
@@ -1090,121 +1131,6 @@ def _write_json_file(path, payload):
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\\n", encoding="utf-8")
 
 
-def _selected_fields(value, names):
-    return {name: value[name] for name in names if name in value}
-
-
-def _project_codex_user_message(value):
-    if not isinstance(value, str):
-        return ""
-    stripped = value.lstrip()
-    for prefix in CODEX_SYSTEM_INJECTED_PREFIXES:
-        if stripped.startswith(prefix):
-            return prefix
-    return "user"
-
-
-def _project_codex_record(obj):
-    projected = _selected_fields(obj, ("timestamp", "time", "created_at", "type", "model", "model_name", "usage"))
-    obj_type = obj.get("type")
-    payload = obj.get("payload")
-    if isinstance(payload, dict):
-        if obj_type == "session_meta":
-            payload_fields = (
-                "id",
-                "forked_from_id",
-                "source",
-                "thread_source",
-                "cwd",
-                "model_provider",
-                "agent_nickname",
-            )
-        elif obj_type == "turn_context":
-            payload_fields = ("type", "model", "model_name", "model_info", "turn_id")
-        else:
-            payload_fields = ("type", "model", "model_name", "model_info", "info", "turn_id")
-        projected_payload = _selected_fields(payload, payload_fields)
-        if obj_type == "token_usage_record":
-            projected_payload.update(_selected_fields(payload, ("response_id", "thread_id", "service_tier")))
-            if isinstance(payload.get("usage"), dict):
-                projected_payload["usage"] = _selected_fields(payload["usage"], CODEX_USAGE_RECORD_FIELDS)
-        if obj_type == "world_state" and isinstance(payload.get("state"), dict):
-            model = payload["state"].get("model")
-            if isinstance(model, str):
-                projected_payload["state"] = {"model": model}
-        if obj_type == "event_msg" and payload.get("type") == "thread_settings_applied":
-            if isinstance(payload.get("thread_settings"), dict):
-                projected_payload["thread_settings"] = _selected_fields(payload["thread_settings"], ("service_tier",))
-        if obj_type == "event_msg" and payload.get("type") == "user_message":
-            projected_payload["message"] = _project_codex_user_message(payload.get("message"))
-        projected["payload"] = projected_payload
-
-    for container_name in ("data", "result", "response"):
-        container = obj.get(container_name)
-        if not isinstance(container, dict) or not isinstance(container.get("usage"), dict):
-            continue
-        projected[container_name] = _selected_fields(
-            container,
-            ("timestamp", "time", "created_at", "model", "model_name", "usage"),
-        )
-    return projected
-
-
-def _build_codex_projection_file(source_path, dest_path):
-    lines = []
-    token_events = 0
-    with source_path.open("r", encoding="utf-8", errors="replace") as handle:
-        for raw in handle:
-            obj = _json_load(raw)
-            if obj is None:
-                continue
-            payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-            if obj.get("type") == "event_msg" and payload.get("type") == "token_count":
-                token_events += 1
-            lines.append(json.dumps(_project_codex_record(obj), ensure_ascii=False, separators=(",", ":")))
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    with dest_path.open("w", encoding="utf-8") as handle:
-        if lines:
-            handle.write("\\n".join(lines))
-            handle.write("\\n")
-    return {
-        "source_bytes": source_path.stat().st_size,
-        "dest_bytes": dest_path.stat().st_size,
-        "token_events": token_events,
-    }
-
-
-def _openclaw_projected_relative_path(source_root, file_path):
-    rel = file_path.relative_to(source_root)
-    name = rel.name
-    if name == "openclaw-agent.sqlite" or name.endswith(".jsonl") or ".reset." in name:
-        return rel
-    normalized_name = f"{name.replace('.jsonl', '__jsonl__')}.jsonl"
-    return Path(*rel.parts[:-1]) / "_normalized" / normalized_name
-
-
-def _project_openclaw_record(obj):
-    return openclaw_project_record(obj)
-
-
-def _build_openclaw_projection_file(source_path, dest_path):
-    if source_path.name == "openclaw-agent.sqlite":
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_path, dest_path)
-        return {"source_bytes": source_path.stat().st_size, "dest_bytes": dest_path.stat().st_size}
-    if openclaw_is_codex_rollout(source_path):
-        return _build_codex_projection_file(source_path, dest_path)
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    with dest_path.open("w", encoding="utf-8") as dst:
-        for raw in openclaw_read_text(source_path).splitlines():
-            if not raw.strip():
-                continue
-            obj = json.loads(raw)
-            dst.write(json.dumps(_project_openclaw_record(obj), ensure_ascii=False, separators=(",", ":")))
-            dst.write("\\n")
-    return {"source_bytes": source_path.stat().st_size, "dest_bytes": dest_path.stat().st_size}
-
-
 def _add_projection_file(items, client, source_path, relative_destination):
     rel = relative_destination.as_posix()
     existing = items.get(rel)
@@ -1250,12 +1176,14 @@ def _build_projection_plan(machine_name, import_name, roots, source_home, state_
             if source_path.name == "archived_sessions":
                 source_shapes.append(("archived_sessions", source_path))
             for bucket, source_root in source_shapes:
-                for file_path in sorted(source_root.rglob("*.jsonl")):
+                for file_path in _iter_codex_session_files(source_root):
                     _add_projection_file(
                         items,
                         client,
                         file_path,
-                        Path("codex") / bucket / root["root_id"] / file_path.relative_to(source_root),
+                        Path("codex") / bucket / root["root_id"] / _strip_codex_compression_suffix(
+                            file_path.relative_to(source_root)
+                        ),
                     )
         elif client == "gemini":
             source_root = source_path / "tmp" if (source_path / "tmp").is_dir() else source_path
@@ -1713,6 +1641,24 @@ if __name__ == "__main__":
     )
     helper = helper.replace("# ANTIGRAVITY_REPAIR_SOURCE", repair_source, 1)
     shared = inspect.getsource(openclaw).replace("from __future__ import annotations", "")
+    projection_source = "\n\n".join(
+        inspect.getsource(function)
+        for function in (
+            _selected_fields,
+            _project_codex_user_message,
+            _project_codex_record,
+            _open_codex_session_text,
+            build_codex_projection_file,
+            _openclaw_projected_relative_path,
+            _write_bytes_if_changed,
+            _zcode_usage_key,
+            _strip_codex_compression_suffix,
+            _iter_codex_session_files,
+            _build_openclaw_projection_file,
+        )
+    )
+    projection_source += "\n\n_build_codex_projection_file = build_codex_projection_file"
+    helper = helper.replace("# SHARED_PROJECTION_SOURCE", projection_source, 1)
     return helper.replace("import tarfile", "import tarfile\n" + shared, 1)
 
 

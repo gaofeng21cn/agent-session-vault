@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+from contextlib import closing
 import gzip
 import hashlib
 import json
@@ -111,17 +112,17 @@ def openclaw_prepare_sqlite(source: Path, destination: Path) -> None:
         records[(session_id, identity)] = (sequence, text, created_at)
 
     if destination.is_file():
-        with sqlite3.connect(destination) as previous:
+        with closing(sqlite3.connect(destination)) as previous:
             sessions.update({row[0]: row[1:] for row in previous.execute("SELECT * FROM session_windows")})
             for sid, seq, text, created_at in previous.execute("SELECT * FROM transcript_events"):
                 add(sid, seq, json.loads(text), created_at)
 
     with tempfile.TemporaryDirectory(prefix=".openclaw-", dir=destination.parent) as temporary:
         snapshot = Path(temporary) / "snapshot.sqlite"
-        with sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True) as live:
-            with sqlite3.connect(snapshot) as copy:
+        with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as live:
+            with closing(sqlite3.connect(snapshot)) as copy:
                 live.backup(copy)
-        with sqlite3.connect(snapshot) as database:
+        with closing(sqlite3.connect(snapshot)) as database:
             tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for table in ("sessions", "session_windows"):
                 if table in tables:
@@ -157,7 +158,7 @@ def openclaw_prepare_sqlite(source: Path, destination: Path) -> None:
                             add(sid, seq, event, timestamp if isinstance(timestamp, (int, float)) else 0)
 
         output = Path(temporary) / "projection.sqlite"
-        with sqlite3.connect(output) as target:
+        with closing(sqlite3.connect(output)) as target, target:
             target.executescript(
                 "CREATE TABLE session_windows(session_id TEXT PRIMARY KEY,model_provider TEXT,model TEXT);"
                 "CREATE TABLE transcript_events(session_id TEXT,seq INTEGER,event_json TEXT,created_at INTEGER,"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .archive_ops import archive_backend, receipt
+from .archive_catalog import prune_orphaned_catalog_segments
 from .archive_sources import load_or_create_machine_id
 from .config import VaultConfig
 
@@ -85,8 +86,10 @@ def compact_archive(
 
     after_stats = repo.stats(mode="raw-data")
     status = "planned" if dry_run else "verified"
+    catalog_segments_pruned = 0
     receipt_path: str | None = None
     if not dry_run:
+        catalog_segments_pruned = prune_orphaned_catalog_segments(backend)
         resolved_machine_id = machine_id or load_or_create_machine_id(config)
         recorded = receipt(
             config,
@@ -105,6 +108,7 @@ def compact_archive(
                 "after_raw_bytes": after_stats.total_size,
                 "net_reclaimed_bytes": before_stats.total_size - after_stats.total_size,
                 "repo_check": check_payload,
+                "catalog_segments_pruned": catalog_segments_pruned,
             },
         )
         receipt_path = str(backend.root / "receipts" / resolved_machine_id / f"{recorded.operation_id}.json")
@@ -120,5 +124,6 @@ def compact_archive(
         "net_reclaimed_bytes": before_stats.total_size - after_stats.total_size,
         "operation": operation_summary,
         "repo_check": check_payload,
+        "catalog_segments_pruned": catalog_segments_pruned,
         "receipt_path": receipt_path,
     }
