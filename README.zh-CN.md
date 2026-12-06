@@ -12,19 +12,18 @@
 
 <p align="center"><strong>会话用量统计与可恢复归档。</strong></p>
 
-OPL Session Vault 是运行在 OPL Fleet 上的本地优先会话投影、Tokscale 聚合与
-Codex 完整归档任务。
+OPL Session Vault v0.1.8 从已批准的 OPL Fleet 节点生成轻量用量投影，由控制节点向 Tokscale 提交一次聚合结果。Tokscale 读取受管视图。
 
-默认产品合同刻意保持精简：从每个已批准的 Fleet 节点构建体积小、可复现的统计投影，
-不让 Tokscale 读取客户端实时目录，并且只在控制节点提交一次。完整会话归档是另一条
-需要显式执行的工作流。
+完整归档逐字节保留原始载荷。Codex 支持按会话归档，并对符合条件的本机文件提供经审阅的裁剪计划。对于 Gemini CLI、Antigravity IDE、OpenClaw、ZCode 等客户端不断增长的目录，可显式配置为 `file_tree` 来源，按原样归档文件。[归档来源配置](docs/zh/CONFIGURATION.md)
+
+同一文件系统支持硬链接时，快照暂存走零拷贝路径，无法链接时回退到复制。Codex 投影以流式方式读取 `.jsonl.gz` 和 `.jsonl.zst` 压缩会话。
 
 ## 职责
 
 | 负责人 | 职责 |
 | --- | --- |
 | OPL Fleet | 节点清单、网络路由、准入、任务投放与产物传输 |
-| OPL Session Vault | 投影语义、导入、stable analytics 副本、Tokscale 执行与 Codex 归档 |
+| OPL Session Vault | 投影语义、导入、stable analytics 副本、Tokscale 执行与完整归档 |
 | Tokscale | 下游用量计算与提交 |
 | Codex、Gemini CLI、OpenClaw、Antigravity IDE、ZCode | 各自的实时会话目录和 API |
 

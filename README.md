@@ -12,20 +12,18 @@
 
 <p align="center"><strong>Session analytics and recoverable archives.</strong></p>
 
-OPL Session Vault is the local-first projection, Tokscale aggregation, and
-full-fidelity Codex archive job for OPL Fleet.
+OPL Session Vault v0.1.8 builds lightweight usage projections from approved OPL Fleet nodes and submits aggregate usage to Tokscale once from the controller. Tokscale reads the managed view.
 
-The default product contract is deliberately narrow: build a compact,
-reproducible analytics projection from every approved Fleet node, keep Tokscale
-away from live client roots, and submit once from the controller. Complete
-conversation archives are a separate, explicit workflow.
+The full-fidelity archive preserves original payloads byte for byte. Codex has native session-aware archiving and a reviewed prune plan for eligible local files. For growing directories from Gemini CLI, Antigravity IDE, OpenClaw, ZCode, and other clients, configure explicit `file_tree` sources to archive their files as-is. [Archive source configuration](docs/en/CONFIGURATION.md)
+
+Snapshot staging uses zero-copy hardlinks on the same filesystem where supported and falls back to copying. Codex projections stream compressed `.jsonl.gz` and `.jsonl.zst` sessions.
 
 ## Responsibilities
 
 | Owner | Responsibility |
 | --- | --- |
 | OPL Fleet | Node inventory, network routes, admission, dispatch, and artifact transport |
-| OPL Session Vault | Projection semantics, imports, stable analytics copies, Tokscale execution, and Codex archives |
+| OPL Session Vault | Projection semantics, imports, stable analytics copies, Tokscale execution, and full-fidelity archives |
 | Tokscale | Downstream usage calculation and submission |
 | Codex, Gemini CLI, OpenClaw, Antigravity IDE, ZCode | Their own live session roots and APIs |
 
