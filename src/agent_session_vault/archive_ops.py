@@ -707,6 +707,8 @@ def _cleanup_cycle_staging(config: VaultConfig, staging_root: Path, cycle_id: st
 def _has_uncovered_archived_sessions(config: VaultConfig, machine_id: str) -> bool:
     scan = scan_codex_sources(config, machine_id=machine_id)
     backend: ResticArchiveBackend | None = None
+    snapshot_dirs_by_id: dict[str, Path] | None = None
+    repo_checked = False
     now = datetime.now(UTC)
 
     for scanned in scan.sources:
@@ -725,17 +727,19 @@ def _has_uncovered_archived_sessions(config: VaultConfig, machine_id: str) -> bo
         if latest is None:
             return True
         snapshot, manifest = latest
-        snapshot_dir = next(
-            (path for path in backend.iter_snapshot_dirs(machine_id) if path.name == snapshot.snapshot_id),
-            None,
-        )
+        if snapshot_dirs_by_id is None:
+            snapshot_dirs_by_id = {path.name: path for path in backend.iter_snapshot_dirs(machine_id)}
+        snapshot_dir = snapshot_dirs_by_id.get(snapshot.snapshot_id)
         if snapshot_dir is None:
             return True
-        verification = backend.verify_snapshot(snapshot_dir, deep=True)
+        verification = backend.verify_snapshot(snapshot_dir, deep=True, run_repo_check=not repo_checked)
         if verification.get("status") != "verified":
             if antigravity:
                 return True
             raise ValueError(f"latest archive snapshot is not deeply verified: {snapshot.snapshot_id}")
+        repo_check = verification.get("repo_check")
+        if isinstance(repo_check, dict) and repo_check.get("ok"):
+            repo_checked = True
 
         if antigravity:
             cold_days = scanned.cold_age_days if scanned.cold_age_days is not None else config.archive.cold_age_days
