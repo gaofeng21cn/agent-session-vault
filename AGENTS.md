@@ -27,7 +27,7 @@ and artifact-transport control plane.
   analytics. Archive cycles never prune; restore stays in staging; local prune
   requires a digest-protected plan and all runtime evidence.
 - Preserve Codex prune rules. Verify and prune Antigravity by whole session
-  within each source. Claude Code and file trees support archive and restore.
+  within each source. Claude Code, OpenClaw, and file trees support archive and restore.
 - Treat Tokscale as a downstream exporter. Never patch it or run it outside
   the repository entrypoint. When package currentness matters, check it fresh
   or pass `AGENT_SESSION_VAULT_TOKSCALE_PACKAGE=<package>` explicitly.

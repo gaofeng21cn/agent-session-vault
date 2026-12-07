@@ -6,11 +6,13 @@ from datetime import UTC, datetime, timedelta
 import errno
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 
 import pytest
 
 import agent_session_vault.archive_ops as archive_ops
+import agent_session_vault.archive_restore as archive_restore
 import agent_session_vault.archive_sources as archive_sources
 from agent_session_vault.archive_ops import archive_cycle, build_snapshot, init_backend, publish_snapshot, verify_snapshot
 from agent_session_vault.archive_prune import apply_prune_plan, build_prune_plan, load_prune_plan, write_prune_plan
@@ -1107,3 +1109,310 @@ def test_antigravity_capture_copies_recent_files_within_24h_to_isolate_live_writ
     published = publish_snapshot(config, built.staging_root)
     assert len(published) == 1
     assert any(item.member == transcript.relative_to(root).as_posix() for item in published[0].manifests[0].files)
+
+
+def _create_openclaw_agent_db(path: Path, rows: list[tuple[str, int, str, int]], *, keep_open: bool = False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+        "CREATE TABLE session_windows(session_id TEXT PRIMARY KEY, model_provider TEXT, model TEXT);"
+        "INSERT INTO session_windows VALUES('session-main','gflab','deepseek-flash');"
+        "CREATE TABLE transcript_events(session_id TEXT, seq INTEGER, event_json TEXT, created_at INTEGER);"
+    )
+    conn.commit()
+    if rows:
+        conn.executemany("INSERT INTO transcript_events VALUES(?,?,?,?)", rows)
+        conn.commit()
+    if keep_open:
+        return conn
+    conn.close()
+    return None
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "fake",
+        pytest.param(
+            "restic",
+            marks=[
+                pytest.mark.restic_integration,
+                pytest.mark.skipif(shutil.which("restic") is None, reason="restic executable is unavailable"),
+            ],
+        ),
+    ],
+)
+def test_openclaw_online_sqlite_snapshot_dedup_and_staging_restore(tmp_path: Path, capsys, backend: str) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    home = codex.parent
+    root = home / ".openclaw"
+    _archive_source_paths(config_path, f'{{path = "{root}", kind = "openclaw_root", label = "openclaw"}}')
+    config = load_config(config_path)
+
+    old = datetime(2026, 8, 1, tzinfo=UTC)
+    t1_ms, t2_ms, t3_ms = 1794200000000, 1794300000000, 1794400000000
+    main_db = root / "agents/main/agent/openclaw-agent.sqlite"
+    main_conn = _create_openclaw_agent_db(
+        main_db,
+        [
+            ("session-main", 1, '{"type":"message","id":"m1"}', t1_ms),
+            ("session-main", 2, '{"type":"message","id":"m2"}', t2_ms),
+        ],
+        keep_open=True,
+    )
+    state_db = root / "state/openclaw.sqlite"
+    state_db.parent.mkdir(parents=True, exist_ok=True)
+    state_conn = sqlite3.connect(state_db)
+    state_conn.executescript(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+        "CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);"
+        "INSERT INTO kv VALUES('status','live-in-wal');"
+    )
+    state_conn.commit()
+    try:
+        assert (root / "agents/main/agent/openclaw-agent.sqlite-wal").stat().st_size > 0
+        assert (root / "state/openclaw.sqlite-wal").stat().st_size > 0
+
+        empty_db = root / "agents/empty/agent/empty.sqlite"
+        empty_db.parent.mkdir(parents=True, exist_ok=True)
+        empty_db.write_bytes(b"")
+
+        root_cfg = root / "openclaw.json"
+        root_cfg.write_text('{"version":1}\n', encoding="utf-8")
+        os.utime(root_cfg, (old.timestamp(), old.timestamp()))
+        active_log = root / "agents/main/sessions/active.jsonl"
+        active_log.parent.mkdir(parents=True, exist_ok=True)
+        active_log.write_text('{"ok":true}\n', encoding="utf-8")
+
+        excluded_paths = [
+            root / "tools/node/bin/node",
+            root / "deployment/pkg.bin",
+            root / "tmp/scratch.txt",
+            root / "models/model.gguf",
+            root / "browser/cache.bin",
+            root / "npm/pkg.tgz",
+            root / "cache/c.bin",
+            root / "locks/a.lock",
+            root / "logs/gateway.log",
+            root / "local-plugins/foo/node_modules/pkg/index.js",
+            root / "agents/main/agent/codex-home/.tmp/x",
+            root / "workspace/tmp/t.txt",
+            root / "agents/main/agent/codex-home/thread-writer-locks/l.lock",
+            root / "workspace/__pycache__/a.pyc",
+            root / "workspace/.venv/bin/py",
+            root / "workspace/.git/HEAD",
+            root / ".DS_Store",
+            root / "agents/main/agent/openclaw-agent.sqlite.generation-lock.sqlite",
+            root / "agents/main/agent/openclaw-agent.sqlite.generation-writer.sqlite",
+            root / "agents/main/agent/openclaw-agent.sqlite.reindex-lock.sqlite",
+            root / "agents/main/agent/openclaw-agent.sqlite.seal",
+            root / "agents/main/agent/app.lock",
+            root / "agents/main/agent/run.pid",
+            root / "agents/main/agent/ipc.sock",
+        ]
+        for excluded in excluded_paths:
+            excluded.parent.mkdir(parents=True, exist_ok=True)
+            excluded.write_text("excluded", encoding="utf-8")
+        (root / "workspace").mkdir(parents=True, exist_ok=True)
+        (root / "workspace/link.txt").symlink_to(root_cfg)
+        (root / "linked-dir").symlink_to(root / "tmp", target_is_directory=True)
+
+        init_backend(config)
+        first = archive_cycle(config, due_only=False, deep=True)
+        assert first.status == "verified", first
+        assert first.staging_cleanup == "removed"
+        assert len(first.verifications) == 1 and first.verifications[0]["deep"] is True
+
+        catalog = query_catalog(config, client="openclaw")
+        catalog_paths = {row.path for row in catalog}
+        expected_paths = {
+            ".openclaw/openclaw.json",
+            ".openclaw/agents/main/agent/openclaw-agent.sqlite",
+            ".openclaw/agents/main/sessions/active.jsonl",
+            ".openclaw/agents/empty/agent/empty.sqlite",
+            ".openclaw/state/openclaw.sqlite",
+        }
+        assert catalog_paths == expected_paths
+        by_path = {row.path: row for row in catalog}
+        assert by_path[".openclaw/openclaw.json"].session_id == "openclaw:root"
+        assert by_path[".openclaw/openclaw.json"].parse_status == "opaque"
+        assert by_path[".openclaw/state/openclaw.sqlite"].session_id == "openclaw:state"
+        assert by_path[".openclaw/state/openclaw.sqlite"].parse_status == "sqlite"
+        main_row = by_path[".openclaw/agents/main/agent/openclaw-agent.sqlite"]
+        assert main_row.session_id == "agent:main"
+        assert main_row.parse_status == "sqlite"
+        assert main_row.start_at == datetime.fromtimestamp(t1_ms / 1000.0, UTC).isoformat()
+        assert main_row.end_at == datetime.fromtimestamp(t2_ms / 1000.0, UTC).isoformat()
+
+        published_snap = archive_ops.archive_backend(config).load_verified_metadata(
+            archive_ops.archive_backend(config).iter_snapshot_dirs()[0]
+        )
+        main_manifest_rec = next(
+            rec for rec in published_snap.manifests[0].files if rec.path == ".openclaw/agents/main/agent/openclaw-agent.sqlite"
+        )
+        assert main_manifest_rec.time_source == "sqlite_event"
+
+        second = archive_cycle(config, due_only=False, deep=True)
+        assert second.status == "verified"
+        assert second.dedup is not None
+        assert second.dedup["new_content_files"] == 0
+        assert second.dedup["new_objects"] == 0
+        assert second.dedup["reused_files"] == len(expected_paths)
+
+        main_conn.execute(
+            "INSERT INTO transcript_events VALUES(?,?,?,?)",
+            ("session-main", 3, '{"type":"message","id":"m3"}', t3_ms),
+        )
+        main_conn.commit()
+        third = archive_cycle(config, due_only=False, deep=True)
+        assert third.status == "verified"
+        assert third.dedup is not None
+        assert third.dedup["new_content_files"] == 1
+        assert third.dedup["reused_files"] == len(expected_paths) - 1
+    finally:
+        main_conn.close()
+        state_conn.close()
+
+    restore_dir = tmp_path / "restored-openclaw"
+    plan_path = tmp_path / "restore-openclaw.json"
+    args = ["--config", str(config_path), "archive"]
+    assert main([
+        *args, "plan-restore", "--destination", str(restore_dir), "--client", "openclaw",
+        "--session-id", "agent:main", "--plan-path", str(plan_path), "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["mode"] == "staging"
+    assert main([*args, "restore", "--plan", str(plan_path), "--json"]) == 0
+    restored_payload = json.loads(capsys.readouterr().out)
+    assert restored_payload["status"] == "verified"
+    assert restored_payload["sqlite_verified_files"] == 1
+    restored_db = restore_dir / ".openclaw/agents/main/agent/openclaw-agent.sqlite"
+    assert restored_db.is_file()
+    assert not any(
+        p.name.endswith(("-wal", "-shm", "-journal")) for p in restore_dir.rglob("*")
+    )
+    os.chmod(restored_db, 0o400)
+    os.chmod(restored_db.parent, 0o500)
+    try:
+        with sqlite3.connect(restored_db.as_uri() + "?mode=ro", uri=True) as ro:
+            assert ro.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+            rows = ro.execute("SELECT seq, event_json FROM transcript_events ORDER BY seq").fetchall()
+            assert [seq for seq, _ in rows] == [1, 2, 3]
+    finally:
+        os.chmod(restored_db.parent, 0o700)
+        os.chmod(restored_db, 0o600)
+
+
+def test_openclaw_sqlite_corruption_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    config_path, codex, backend = _config(tmp_path)
+    root = codex.parent / ".openclaw"
+    _archive_source_paths(config_path, f'{{path = "{root}", kind = "openclaw_root"}}')
+    config = load_config(config_path)
+    init_backend(config)
+
+    bad_db = root / "agents/main/agent/openclaw-agent.sqlite"
+    bad_db.parent.mkdir(parents=True, exist_ok=True)
+    bad_db.write_bytes(b"not-a-sqlite-database")
+    failed = archive_cycle(config, due_only=False, deep=True)
+    assert failed.status == "failed"
+    assert failed.reason == "snapshot_build_failed"
+    assert "invalid header" in (failed.error or "")
+    assert not list((backend / "snapshots").rglob("COMMITTED"))
+
+    bad_db.unlink()
+    _create_openclaw_agent_db(bad_db, [("session-main", 1, '{"id":"m1"}', 1794200000000)])
+    raw = bytearray(bad_db.read_bytes())
+    assert len(raw) >= 8192
+    for offset in range(4096, len(raw)):
+        raw[offset] ^= 0xFF
+    bad_db.write_bytes(bytes(raw))
+    failed_btree = archive_cycle(config, due_only=False, deep=True)
+    assert failed_btree.status == "failed"
+    assert failed_btree.reason == "snapshot_build_failed"
+    assert not list((backend / "snapshots").rglob("COMMITTED"))
+
+    bad_db.unlink()
+    _create_openclaw_agent_db(bad_db, [("session-main", 1, '{"id":"m1"}', 1794200000000)])
+    ok = archive_cycle(config, due_only=False, deep=True)
+    assert ok.status == "verified"
+
+    restore_dir = tmp_path / "restore-corrupt"
+    plan = build_restore_plan(config, destination=restore_dir, client="openclaw", session_id="agent:main")
+    monkeypatch.setattr(
+        archive_restore,
+        "_verify_sqlite_file",
+        lambda path: (_ for _ in ()).throw(ValueError(f"SQLite integrity check failed: {path}")),
+    )
+    with pytest.raises(ValueError, match="SQLite integrity check failed"):
+        restore_plan(config, plan)
+    assert not (restore_dir / ".openclaw/agents/main/agent/openclaw-agent.sqlite").exists()
+
+
+def test_openclaw_capture_links_only_cold_non_sqlite_and_detects_mutation(tmp_path: Path) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    root = codex.parent / ".openclaw"
+    _archive_source_paths(config_path, f'{{path = "{root}", kind = "openclaw_root"}}')
+    config = load_config(config_path)
+    init_backend(config)
+
+    old = datetime(2026, 8, 1, tzinfo=UTC)
+    cold_cfg = root / "openclaw.json"
+    cold_cfg.parent.mkdir(parents=True, exist_ok=True)
+    cold_cfg.write_text('{"cold":true}\n', encoding="utf-8")
+    os.utime(cold_cfg, (old.timestamp(), old.timestamp()))
+
+    hot_log = root / "agents/main/sessions/live.jsonl"
+    hot_log.parent.mkdir(parents=True, exist_ok=True)
+    hot_log.write_text('{"hot":true}\n', encoding="utf-8")
+
+    cold_db = root / "state/openclaw.sqlite"
+    _create_openclaw_agent_db(cold_db, [("session-main", 1, '{"id":"m1"}', 1794200000000)])
+    os.utime(cold_db, (old.timestamp(), old.timestamp()))
+
+    built = build_snapshot(config, machine_id="machine-test")
+    payload = built.staging_root / built.manifests[0].source.source_id / "payload"
+    assert (payload / "openclaw.json").samefile(cold_cfg)
+    assert not (payload / "agents/main/sessions/live.jsonl").samefile(hot_log)
+    assert not (payload / "state/openclaw.sqlite").samefile(cold_db)
+
+    cold_cfg.write_text('{"cold":"mutated"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="staged file checksum mismatch"):
+        publish_snapshot(config, built.staging_root)
+    assert not query_catalog(config, client="openclaw")
+
+
+def test_openclaw_due_only_initial_coverage_and_prune_skip(tmp_path: Path, monkeypatch) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    root = codex.parent / ".openclaw"
+    _archive_source_paths(config_path, f'{{path = "{root}", kind = "openclaw_root", label = "openclaw"}}')
+    config = load_config(config_path)
+    init_backend(config)
+    machine_id = _current_machine_id(config)
+
+    db = root / "state/openclaw.sqlite"
+    _create_openclaw_agent_db(db, [("session-main", 1, '{"id":"m1"}', 1794200000000)])
+    cfg = root / "openclaw.json"
+    cfg.write_text("{}\n", encoding="utf-8")
+    assert archive_ops._has_uncovered_archived_sessions(config, machine_id)
+
+    first = archive_cycle(config, due_only=True, deep=True)
+    assert first.status == "verified"
+
+    (root / "extra.json").write_text('{"after":1}\n', encoding="utf-8")
+    assert archive_cycle(config, due_only=True, deep=True).status == "not_due"
+
+    config.paths.import_root.mkdir(parents=True, exist_ok=True)
+    assert mirror_stable_layer(config).status == "verified"
+    plan = build_prune_plan(config, now=datetime(2026, 9, 20, tzinfo=UTC), preview_runner=_preview)
+    assert not plan.entries
+    assert plan.skipped["client_archive_only"] == 3
+
+    manifest_path = next((config.archive.root / "snapshots").rglob("manifest.json"))
+    manifest_path.write_text(
+        manifest_path.read_text(encoding="utf-8").replace("openclaw.json", "openclaw-tampered.json"),
+        encoding="utf-8",
+    )
+    corrupt_due = archive_cycle(config, due_only=True, deep=True)
+    assert corrupt_due.status == "failed"
+    assert corrupt_due.reason == "archive_admission_failed"
+    assert "latest archive snapshot is not deeply verified" in (corrupt_due.error or "")

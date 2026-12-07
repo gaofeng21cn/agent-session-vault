@@ -52,13 +52,15 @@ def test_load_multiclient_archive_sources(tmp_path: Path) -> None:
 source_paths = [
   { path = ".gemini/antigravity", kind = "antigravity_root", cold_age_days = 0 },
   { path = ".claude/projects", kind = "claude_code", label = "projects" },
+  { path = ".openclaw", kind = "openclaw_root", label = "openclaw" },
 ]
 """,
         encoding="utf-8",
     )
-    antigravity, claude = load_config(config_path).archive.source_paths
+    antigravity, claude, openclaw = load_config(config_path).archive.source_paths
     assert (antigravity.kind, antigravity.cold_age_days) == ("antigravity_root", 0)
     assert (claude.kind, claude.label, claude.cold_age_days) == ("claude_code", "projects", None)
+    assert (openclaw.kind, openclaw.label, openclaw.cold_age_days) == ("openclaw_root", "openclaw", None)
 
 
 @pytest.mark.parametrize("field", ['kind = "unknown"', 'kind = ""', 'kind = 5'])

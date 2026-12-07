@@ -57,8 +57,8 @@ source_paths = ["~/.codex", "~/workspace/project/.codex"]
 
 An explicit list replaces automatic discovery. Table entries require `path`
 and support an optional `label`. The accepted kinds are `codex_home`
-(the default), `project_root`, `antigravity_root`, `claude_code`, and
-`file_tree`. A source can set a non-negative integer `cold_age_days`.
+(the default), `project_root`, `antigravity_root`, `claude_code`, `openclaw_root`,
+and `file_tree`. A source can set a non-negative integer `cold_age_days`.
 Antigravity uses it for pruning and `--due-only`, falling back to
 `[archive].cold_age_days` when omitted.
 
@@ -71,6 +71,7 @@ source_paths = [
   { path = "~/.gemini/antigravity-cli", kind = "antigravity_root" },
   { path = "~/.gemini/antigravity-ide", kind = "antigravity_root" },
   { path = "~/.claude/projects", kind = "claude_code" },
+  { path = "~/.openclaw", kind = "openclaw_root", label = "openclaw" },
 ]
 ```
 
@@ -78,7 +79,9 @@ Each Antigravity root is indexed as `client = "antigravity"`. Archived paths
 preserve `.gemini/<relative-path>` for roots under `<home>/.gemini`, or use
 `antigravity/<label-or-root-name>` elsewhere. Claude Code roots are indexed as
 `client = "claude"` and use `.claude/<relative-path>` under `<home>/.claude`,
-or `claude/<label-or-root-name>` elsewhere.
+or `claude/<label-or-root-name>` elsewhere. OpenClaw roots are indexed as
+`client = "openclaw"` and use `.openclaw/<relative-path>` for roots at or under
+`<home>/.openclaw`, or `openclaw/<label-or-root-name>` elsewhere.
 
 An explicitly configured `kind = "file_tree"` archives all regular non-symlink
 files under that source as opaque `client = "files"` records. This supports

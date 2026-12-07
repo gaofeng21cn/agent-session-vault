@@ -10,9 +10,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from typing import Iterable
 import uuid
 
@@ -25,12 +26,47 @@ _ARCHIVE_CLIENTS = {
     "project_root": "codex",
     "antigravity_root": "antigravity",
     "claude_code": "claude",
+    "openclaw_root": "openclaw",
     "file_tree": "files",
 }
 _SQLITE_SUFFIXES = (".db-wal", ".db-shm", ".db")
 _ANTIGRAVITY_CONVERSATION_SUFFIXES = (*_SQLITE_SUFFIXES, ".pb")
 _JSONL_EDGE_BYTES = 64 * 1024
 _ANTIGRAVITY_STATIC_LINK_AGE_SECONDS = 86400
+_OPENCLAW_EXCLUDED_TOP_DIRS = frozenset(
+    {"tools", "deployment", "tmp", "models", "browser", "npm", "cache", "locks", "logs"}
+)
+_OPENCLAW_EXCLUDED_NESTED_DIRS = frozenset(
+    {"node_modules", ".tmp", "tmp", "thread-writer-locks", "__pycache__", ".venv", ".git"}
+)
+_OPENCLAW_EXCLUDED_FILE_NAMES = frozenset({".DS_Store"})
+_OPENCLAW_SQLITE_SUFFIXES = (".sqlite", ".sqlite3", ".db", ".db3")
+_OPENCLAW_SQLITE_SIDECAR_SUFFIXES = (
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite-journal",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".sqlite3-journal",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".db3-wal",
+    ".db3-shm",
+    ".db3-journal",
+)
+_OPENCLAW_VOLATILE_FILE_SUFFIXES = (
+    ".lock",
+    ".pid",
+    ".sock",
+    ".socket",
+    ".ipc",
+    ".generation-lock.sqlite",
+    ".generation-writer.sqlite",
+    ".reindex-lock.sqlite",
+    ".sqlite.seal",
+)
+_SQLITE_MAGIC = b"SQLite format 3\x00"
 
 
 @dataclass(frozen=True)
@@ -187,6 +223,11 @@ def _relative_root(config: VaultConfig, path: Path, item: ArchiveSourceConfig) -
     workspace = config.paths.workspace_root.expanduser().resolve()
     resolved = path.resolve()
     client = _ARCHIVE_CLIENTS[item.kind]
+    if client == "openclaw":
+        base = home / ".openclaw"
+        if resolved == base or resolved.is_relative_to(base):
+            return resolved.relative_to(home).as_posix()
+        return Path("openclaw", item.label or resolved.name).as_posix()
     if client in {"antigravity", "claude"}:
         base = home / (".gemini" if client == "antigravity" else ".claude")
         if resolved.is_relative_to(base):
@@ -295,6 +336,104 @@ def _iter_claude_code_files(root: Path) -> Iterable[Path]:
     return (path for path in sorted(root.rglob("*.jsonl")) if not path.is_symlink() and path.is_file())
 
 
+def _is_openclaw_sqlite(path: Path) -> bool:
+    low = path.name.lower()
+    return not low.endswith(_OPENCLAW_VOLATILE_FILE_SUFFIXES) and low.endswith(_OPENCLAW_SQLITE_SUFFIXES)
+
+
+def _verify_sqlite_file(path: Path) -> None:
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)) as conn:
+            row = conn.execute("PRAGMA quick_check(1)").fetchone()
+    except sqlite3.Error as exc:
+        raise ValueError(f"SQLite integrity check failed: {path}: {exc}") from exc
+    result = row[0] if row else None
+    if result != "ok":
+        raise ValueError(f"SQLite integrity check failed: {path}: {result!r}")
+
+
+def _iter_openclaw_files(root: Path) -> Iterable[Path]:
+    def walk_error(exc: OSError) -> None:
+        if not isinstance(exc, FileNotFoundError):
+            raise exc
+
+    for directory, subdirs, filenames in os.walk(root, onerror=walk_error):
+        parent = Path(directory)
+        excluded_dirs = (
+            _OPENCLAW_EXCLUDED_TOP_DIRS | _OPENCLAW_EXCLUDED_NESTED_DIRS
+            if parent == root
+            else _OPENCLAW_EXCLUDED_NESTED_DIRS
+        )
+        kept_subdirs: list[str] = []
+        for name in sorted(subdirs):
+            if name in excluded_dirs:
+                continue
+            child = parent / name
+            try:
+                info = child.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                continue
+            kept_subdirs.append(name)
+        subdirs[:] = kept_subdirs
+        for name in sorted(filenames):
+            if name in _OPENCLAW_EXCLUDED_FILE_NAMES:
+                continue
+            low = name.lower()
+            if low.endswith(_OPENCLAW_SQLITE_SIDECAR_SUFFIXES) or low.endswith(_OPENCLAW_VOLATILE_FILE_SUFFIXES):
+                continue
+            path = parent / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            yield path
+
+
+def _openclaw_unit_id(root: Path, path: Path) -> str:
+    parts = path.relative_to(root).parts
+    if len(parts) >= 2 and parts[0] == "agents":
+        return f"agent:{parts[1]}"
+    if len(parts) == 1:
+        return "openclaw:root"
+    return f"openclaw:{parts[0]}"
+
+
+def _openclaw_timestamp(value: object) -> str | None:
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        seconds = numeric / 1000.0 if abs(numeric) >= 1e11 else numeric
+        return _timestamp(seconds)
+    if isinstance(value, str):
+        text = value.strip()
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+            numeric = float(text)
+            seconds = numeric / 1000.0 if abs(numeric) >= 1e11 else numeric
+            return _timestamp(seconds)
+    return _timestamp(value)
+
+
+def _openclaw_sqlite_times(path: Path) -> tuple[str | None, str | None]:
+    if path.name != "openclaw-agent.sqlite" or not path.is_file() or path.stat().st_size == 0:
+        return None, None
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)) as conn:
+            table = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='transcript_events'"
+            ).fetchone()
+            if table is None:
+                return None, None
+            row = conn.execute("SELECT MIN(created_at), MAX(created_at) FROM transcript_events").fetchone()
+    except (OSError, sqlite3.Error):
+        return None, None
+    if row is None:
+        return None, None
+    return _openclaw_timestamp(row[0]), _openclaw_timestamp(row[1])
+
+
 def _jsonl_timestamp(line: bytes, keys: tuple[str, ...]) -> str | None:
     try:
         event = json.loads(line)
@@ -388,6 +527,92 @@ def _capture_antigravity_file(path: Path, destination: Path, static_before: floa
     return _capture_file(path, destination)
 
 
+def _cleanup_sqlite_artifacts(destination: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = destination if not suffix else destination.with_name(destination.name + suffix)
+        candidate.unlink(missing_ok=True)
+
+
+def _capture_openclaw_sqlite(path: Path, destination: Path) -> bool:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"archive capture must be a regular file, not a link: {path}") from exc
+        raise
+    with os.fdopen(descriptor, "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"archive source is not a regular file: {path}")
+        header = source.read(len(_SQLITE_MAGIC))
+
+    wal_mtime_ns = 0
+    wal_has_data = False
+    wal_path = path.with_name(path.name + "-wal")
+    try:
+        wal_stat = wal_path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISREG(wal_stat.st_mode):
+            wal_mtime_ns = wal_stat.st_mtime_ns
+            wal_has_data = wal_stat.st_size > 0
+    effective_mtime_ns = max(before.st_mtime_ns, wal_mtime_ns)
+
+    if before.st_size == 0 and not wal_has_data:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("xb"):
+            pass
+        os.chmod(destination, stat.S_IMODE(before.st_mode))
+        os.utime(destination, ns=(before.st_atime_ns, effective_mtime_ns))
+        return False
+
+    if before.st_size > 0 and header != _SQLITE_MAGIC:
+        raise ValueError(f"OpenClaw SQLite file has invalid header: {path}")
+
+    lstat_now = path.lstat()
+    if stat.S_ISLNK(lstat_now.st_mode) or (lstat_now.st_dev, lstat_now.st_ino) != (before.st_dev, before.st_ino):
+        raise ValueError(f"archive source changed during open: {path}")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"staged SQLite destination already exists: {destination}")
+    try:
+        source_uri = path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(source_uri, uri=True, timeout=30.0)) as src_conn:
+            with closing(sqlite3.connect(destination)) as dst_conn:
+                src_conn.backup(dst_conn)
+                dst_conn.execute("PRAGMA journal_mode=DELETE")
+        for suffix in ("-wal", "-shm", "-journal"):
+            destination.with_name(destination.name + suffix).unlink(missing_ok=True)
+        _verify_sqlite_file(destination)
+    except sqlite3.Error as exc:
+        _cleanup_sqlite_artifacts(destination)
+        raise ValueError(f"OpenClaw SQLite online snapshot failed: {path}: {exc}") from exc
+    except Exception:
+        _cleanup_sqlite_artifacts(destination)
+        raise
+
+    os.chmod(destination, stat.S_IMODE(before.st_mode))
+    os.utime(destination, ns=(before.st_atime_ns, effective_mtime_ns))
+    return False
+
+
+def _capture_openclaw_file(path: Path, destination: Path, static_before: float) -> bool:
+    if _is_openclaw_sqlite(path):
+        return _capture_openclaw_sqlite(path, destination)
+    info = path.lstat()
+    if stat.S_ISREG(info.st_mode) and info.st_mtime < static_before:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(path, destination, follow_symlinks=False)
+        except OSError:
+            pass
+        else:
+            return False
+    return _capture_file(path, destination)
+
+
 def _scan_source(
     config: VaultConfig,
     machine_id: str,
@@ -418,6 +643,8 @@ def _scan_source(
         candidates = _iter_antigravity_files(root)
     elif item.kind == "claude_code":
         candidates = _iter_claude_code_files(root)
+    elif item.kind == "openclaw_root":
+        candidates = _iter_openclaw_files(root)
     elif item.kind == "file_tree":
         candidates = sorted(root.rglob("*"), key=str)
     else:
@@ -435,10 +662,12 @@ def _scan_source(
             try:
                 if item.kind == "antigravity_root":
                     capture_changed = _capture_antigravity_file(path, read_path, static_before)
+                elif item.kind == "openclaw_root":
+                    capture_changed = _capture_openclaw_file(path, read_path, static_before)
                 else:
                     capture_changed = _capture_file(path, read_path)
             except FileNotFoundError:
-                if source.client == "antigravity":
+                if source.client == "antigravity" or (source.client == "openclaw" and not _is_openclaw_sqlite(path)):
                     warnings.append(f"unstable:{path}")
                     continue
                 # Codex archives by renaming sessions/<date>/<name> into this
@@ -451,14 +680,14 @@ def _scan_source(
             if capture_changed:
                 warnings.append(f"unstable:{path}")
         try:
-            before = read_path.lstat() if source.client == "antigravity" else read_path.stat()
-            if source.client == "antigravity" and not stat.S_ISREG(before.st_mode):
+            before = read_path.lstat() if source.client in {"antigravity", "openclaw"} else read_path.stat()
+            if source.client in {"antigravity", "openclaw"} and not stat.S_ISREG(before.st_mode):
                 warnings.append(f"unstable:{path}")
                 continue
             digest = _sha256_file(read_path)
             after = read_path.stat()
         except FileNotFoundError:
-            if source.client != "antigravity":
+            if source.client != "antigravity" and not (source.client == "openclaw" and not _is_openclaw_sqlite(path)):
                 raise
             warnings.append(f"unstable:{path}")
             continue
@@ -469,6 +698,19 @@ def _scan_source(
         if item.kind == "file_tree":
             session_id = f"file-{hashlib.sha256(relative.as_posix().encode('utf-8')).hexdigest()[:24]}"
             start_at, end_at, parse_status = None, None, "opaque"
+        elif source.client == "openclaw":
+            session_id = _openclaw_unit_id(root, path)
+            is_sqlite = _is_openclaw_sqlite(path)
+            mtime = datetime.fromtimestamp(after.st_mtime, UTC).isoformat()
+            start_at, end_at = (
+                _openclaw_sqlite_times(read_path)
+                if is_sqlite and captured is not None and path.name == "openclaw-agent.sqlite"
+                else (None, None)
+            )
+            time_source = "sqlite_event" if start_at and end_at else "filesystem_mtime"
+            start_at, end_at = start_at or mtime, end_at or mtime
+            start_at, end_at = min(start_at, end_at), max(start_at, end_at)
+            parse_status = "sqlite" if is_sqlite else "opaque"
         elif source.client in {"antigravity", "claude"}:
             if source.client == "antigravity":
                 session_id = _antigravity_session_id(root, path)

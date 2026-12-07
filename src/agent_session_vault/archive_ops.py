@@ -437,7 +437,7 @@ def publish_snapshot(
             total_data_added += summary.data_added
             total_data_added_packed += summary.data_added_packed
 
-        if manifest.source.kind == "antigravity_root":
+        if manifest.source.kind in {"antigravity_root", "openclaw_root"}:
             # A cold staged member can still share its inode with the live file.
             _verify_staged_files(manifest, payload_root)
         bound_snapshot = replace(snapshot, restic_snapshot_id=restic_snapshot_id)
@@ -713,11 +713,12 @@ def _has_uncovered_archived_sessions(config: VaultConfig, machine_id: str) -> bo
 
     for scanned in scan.sources:
         antigravity = scanned.source.kind == "antigravity_root"
+        openclaw = scanned.source.kind == "openclaw_root"
         root = Path(scanned.source.root_path)
         archived_files = tuple(
             item
             for item in scanned.files
-            if antigravity or (scanned.source.client != "claude" and _is_archived_session_path(root, item.source_path))
+            if antigravity or openclaw or (scanned.source.client != "claude" and _is_archived_session_path(root, item.source_path))
         )
         if not archived_files:
             continue
@@ -741,6 +742,8 @@ def _has_uncovered_archived_sessions(config: VaultConfig, machine_id: str) -> bo
         if isinstance(repo_check, dict) and repo_check.get("ok"):
             repo_checked = True
 
+        if openclaw:
+            continue
         if antigravity:
             cold_days = scanned.cold_age_days if scanned.cold_age_days is not None else config.archive.cold_age_days
             cutoff = now - timedelta(days=cold_days)
