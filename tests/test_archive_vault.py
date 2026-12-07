@@ -1416,3 +1416,30 @@ def test_openclaw_due_only_initial_coverage_and_prune_skip(tmp_path: Path, monke
     assert corrupt_due.status == "failed"
     assert corrupt_due.reason == "archive_admission_failed"
     assert "latest archive snapshot is not deeply verified" in (corrupt_due.error or "")
+
+
+def test_archive_cycle_deep_runs_repo_check_when_last_source_is_empty(tmp_path: Path) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    root_a = codex.parent / ".gemini/antigravity-alpha"
+    root_b = codex.parent / ".gemini/antigravity-beta"
+    root_a.mkdir(parents=True)
+    root_b.mkdir(parents=True)
+    _archive_source_paths(
+        config_path,
+        f'{{path = "{root_a}", kind = "antigravity_root", label = "alpha"}}',
+        f'{{path = "{root_b}", kind = "antigravity_root", label = "beta"}}',
+    )
+    config = load_config(config_path)
+    init_backend(config)
+    scan = scan_codex_sources(config)
+    assert len(scan.sources) == 2
+    first_root = Path(scan.sources[0].source.root_path)
+    _antigravity_session(first_root, "nonempty-session", datetime(2026, 8, 1, tzinfo=UTC))
+
+    cycle = archive_cycle(config, due_only=False, deep=True)
+    assert cycle.status == "verified"
+    assert len(cycle.verifications) == 2
+    assert cycle.verifications[-1]["restic_snapshot_id"] is None
+    repo_checks = [row["repo_check"] for row in cycle.verifications if row.get("repo_check") is not None]
+    assert len(repo_checks) == 1
+    assert repo_checks[0]["ok"] is True
