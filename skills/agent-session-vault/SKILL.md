@@ -44,7 +44,7 @@ OPL Fleet 是节点、网络、准入、任务投放和产物传输的唯一来�
 | 冷数据完整批次下沉 | `ops cold-inventory` → AI 用途审阅 → `ops cold-plan` → `ops cold-pack` → `ops cold-cleanup`，均带本轮 `--run-dir`、`--json` | 仅限明确空间优化授权；先核验 TAR 与恢复样本，再清空本轮专属 Trash |
 | 恢复 analytics stable 层 | `storage restore-stable --dest-root <staging> --json` | 只写独立目标 |
 | 审阅既有计划、覆盖和收据 | `archive review --plan <plan> --expected-revision <plan_digest> --json`；共享视图 `vault.archive.review` | 只读；刷新不重试，partial/unknown 先对账 |
-| 查找和恢复旧会话 | `archive list --client all --json`，按需指定客户端生成 `archive plan-restore ... --plan-path <plan> --json`，再 `archive restore --plan <plan> --json` | 只恢复到 staging |
+| 查找和恢复旧会话 | `archive list --client all --json`；一步取回 `archive pull --destination <staging> --json` 或严格单会话原位取回 `archive pull --in-place --client <codex\|antigravity\|claude> --session-id <id> --json`（亦可先 `plan-restore` 再 `restore`） | 常规与 OpenClaw 仅走 staging；`--in-place` 严禁覆盖已有文件且限本机已裁剪会话 |
 | 回收本机冷归档空间 | `archive prune-plan ... --json`，再 `archive prune-apply ... --json` | 仅限用户直接要求清理或已明确授权的自动化 |
 
 所有自动化或需要机器读取回执的调用都传 `--json`。报告实际 status、关键数值、snapshot/plan id
@@ -77,8 +77,7 @@ Tokscale 只读取 Vault 准备的一份受管 projection 和 managed extras，�
 绝不原地改写；另建 `restic-v2` 根目录并完成深检后再决定旧目录去留。maintenance fence 存在时只读
 核对原 runner、日志与真实 `exit_code`，不移除 fence 绕过保护。
 
-恢复只允许 staging。不得手工把恢复文件复制进客户端实时目录，不得合并
-`session_index.jsonl`。
+常规恢复与 OpenClaw 恢复均走 staging；仅已裁剪的 Codex `archived_sessions/`、Antigravity 与 Claude Code 单会话支持 `--in-place` 零覆盖硬链接原位取回。严禁手工把恢复文件复制进客户端实时目录，不得合并 `session_index.jsonl`。
 
 ## 裁剪授权
 

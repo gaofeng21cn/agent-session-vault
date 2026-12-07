@@ -285,6 +285,28 @@ agent-session-vault archive restore --plan /path/to/restore-plan.json --json
 恢复命令校验 archive member、文件 checksum 以及 OpenClaw 非空 SQLite 完整性
 （`PRAGMA quick_check(1)`），并写入独立的 staging 目录。
 
+如需一步快捷取回，可使用 `archive pull`：
+
+```bash
+# 全客户端（含 OpenClaw 在线 SQLite）一步取回到独立 staging 目录
+agent-session-vault archive pull \
+  --destination /path/to/restore-staging \
+  --client openclaw \
+  --session-id openclaw:state \
+  --json
+
+# 仅面向已裁剪单会话的严格无覆盖原位取回（支持 codex archived_sessions、antigravity、claude）
+agent-session-vault archive pull \
+  --in-place \
+  --client antigravity \
+  --session-id <session-id> \
+  --json
+```
+
+`--in-place` 拒绝 `openclaw`、`all`、`files`、缺少 `--session-id`、`--collision-policy overwrite`、
+已存在本地目标、符号链接及跨机快照；对 Codex 仅取回 `archived_sessions/` 成员，绝不触碰
+`sessions/` 或 `session_index.jsonl`。
+
 ## 本机裁剪
 
 会话裁剪与下述冷数据清理是破坏性流程。先确保候选没有活跃写入，再生成并审阅计划，最后应用同一份计划：
@@ -341,6 +363,9 @@ agent-session-vault ops cold-plan --run-dir <本轮目录> --decisions <本轮�
 agent-session-vault ops cold-pack --run-dir <本轮目录> --json
 agent-session-vault ops cold-cleanup --run-dir <本轮目录> --json
 ```
+
+`ops cold-*` 的 `session_gate` 同时支持同目录 `archive-maintenance` 阶段回执，或基于
+`archive-cycle-state.v1` 并经 NAS 快照元数据与不可变 `archive-cycle` 回执核验通过的近期独立归档周期。
 
 inventory 只测量完整成果/会话/运行批次；用本轮时间滚动减 30 天，综合整批 mtime、ctime 和
 创建时间。近期根目录直接保留，避免因旧依赖包而遍历和裁掉近期工作。范围仅含 visualizations、

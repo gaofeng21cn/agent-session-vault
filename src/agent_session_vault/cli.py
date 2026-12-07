@@ -18,7 +18,7 @@ from .archive_ops import (
     verify_snapshot,
 )
 from .archive_prune import apply_prune_plan, build_prune_plan, load_prune_plan, prune_plan_payload, write_prune_plan
-from .archive_restore import build_restore_plan, load_restore_plan, restore_plan, write_restore_plan
+from .archive_restore import build_restore_plan, load_restore_plan, pull_archive, restore_plan, write_restore_plan
 from .archive_maintenance import maintenance_status, run_sessions, start_maintenance
 from .config import load_config
 from .daily_ops import DEFAULT_CLIENTS, run_daily_tokscale
@@ -179,6 +179,26 @@ def build_parser() -> argparse.ArgumentParser:
     archive_restore = archive_sub.add_parser("restore", help="Apply a staging restore plan")
     archive_restore.add_argument("--plan", type=Path, required=True)
     archive_restore.add_argument("--json", action="store_true")
+    archive_pull = archive_sub.add_parser(
+        "pull",
+        help="Restore archived entries in one step to staging or safely in-place",
+    )
+    pull_target = archive_pull.add_mutually_exclusive_group(required=True)
+    pull_target.add_argument("--destination", type=Path, default=None)
+    pull_target.add_argument("--in-place", action="store_true")
+    archive_pull.add_argument("--from", dest="from_at", default=None)
+    archive_pull.add_argument("--to", dest="to_at", default=None)
+    archive_pull.add_argument("--machine-id", default=None)
+    archive_pull.add_argument(
+        "--client",
+        default="codex",
+        help="Client: codex (default), antigravity, claude, openclaw, files, or all",
+    )
+    archive_pull.add_argument("--session-id", default=None)
+    archive_pull.add_argument("--source-id", default=None)
+    archive_pull.add_argument("--collision-policy", choices=["error", "overwrite"], default="error")
+    archive_pull.add_argument("--dry-run", action="store_true")
+    archive_pull.add_argument("--json", action="store_true")
     archive_prune_plan = archive_sub.add_parser("prune-plan", help="Build a verified local prune plan")
     archive_prune_plan.add_argument("--plan-path", required=True, type=Path)
     archive_prune_plan.add_argument("--json", action="store_true")
@@ -550,6 +570,23 @@ def main(argv: list[str] | None = None) -> int:
         payload = restore_plan(config, load_restore_plan(args.plan))
         _json_dump(payload) if args.json else print(payload)
         return 0
+
+    if args.command == "archive" and args.archive_command == "pull":
+        payload = pull_archive(
+            config,
+            destination=args.destination,
+            in_place=args.in_place,
+            from_at=args.from_at,
+            to_at=args.to_at,
+            machine_id=args.machine_id,
+            client=args.client,
+            session_id=args.session_id,
+            source_id=args.source_id,
+            collision_policy=args.collision_policy,
+            dry_run=args.dry_run,
+        )
+        _json_dump(payload) if args.json else print(payload)
+        return 0 if payload.get("status") in {"verified", "planned"} else 2
 
     if args.command == "archive" and args.archive_command == "prune-plan":
         plan = build_prune_plan(config)

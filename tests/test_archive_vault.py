@@ -16,7 +16,7 @@ import agent_session_vault.archive_restore as archive_restore
 import agent_session_vault.archive_sources as archive_sources
 from agent_session_vault.archive_ops import archive_cycle, build_snapshot, init_backend, publish_snapshot, verify_snapshot
 from agent_session_vault.archive_prune import apply_prune_plan, build_prune_plan, load_prune_plan, write_prune_plan
-from agent_session_vault.archive_restore import build_restore_plan, restore_plan
+from agent_session_vault.archive_restore import build_restore_plan, pull_archive, restore_plan
 from agent_session_vault.archive_sources import scan_codex_sources
 from agent_session_vault.archive_catalog import query_catalog
 from agent_session_vault.cli import main
@@ -1443,3 +1443,172 @@ def test_archive_cycle_deep_runs_repo_check_when_last_source_is_empty(tmp_path: 
     repo_checks = [row["repo_check"] for row in cycle.verifications if row.get("repo_check") is not None]
     assert len(repo_checks) == 1
     assert repo_checks[0]["ok"] is True
+
+
+def test_archive_pull_staging_dry_run_and_no_matches(tmp_path: Path, capsys) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    openclaw_root = codex.parent / ".openclaw"
+    _archive_source_paths(config_path, f'{{path = "{openclaw_root}", kind = "openclaw_root", label = "openclaw"}}')
+    config = load_config(config_path)
+    init_backend(config)
+
+    db_path = openclaw_root / "agents/main/agent/openclaw-agent.sqlite"
+    _create_openclaw_agent_db(db_path, [("session-main", 1, '{"type":"message","id":"m1"}', 1794200000000)])
+    assert archive_cycle(config, due_only=False, deep=True).status == "verified"
+
+    args = ["--config", str(config_path), "archive"]
+    empty_dir = tmp_path / "pull-empty"
+    assert main([*args, "pull", "--destination", str(empty_dir), "--client", "codex", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "no_matches"
+    assert not empty_dir.exists()
+
+    staging = tmp_path / "pull-staging"
+    assert main([
+        *args, "pull", "--destination", str(staging), "--client", "openclaw",
+        "--session-id", "agent:main", "--dry-run", "--json",
+    ]) == 0
+    planned = json.loads(capsys.readouterr().out)
+    assert planned["status"] == "planned"
+    assert planned["mode"] == "staging"
+    assert planned["dry_run"] is True
+    assert planned["file_count"] == 1
+    assert not staging.exists()
+
+    assert main([
+        *args, "pull", "--destination", str(staging), "--client", "openclaw",
+        "--session-id", "agent:main", "--json",
+    ]) == 0
+    restored = json.loads(capsys.readouterr().out)
+    assert restored["status"] == "verified"
+    assert restored["mode"] == "staging"
+    assert restored["sqlite_verified_files"] == 1
+    assert (staging / ".openclaw/agents/main/agent/openclaw-agent.sqlite").is_file()
+
+
+def test_archive_pull_in_place_recalls_codex_antigravity_and_claude_safely(tmp_path: Path, capsys) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    home = codex.parent
+    ag_root = home / ".gemini/antigravity"
+    ag_root.mkdir(parents=True)
+    claude_root = home / ".claude/projects"
+    claude_root.mkdir(parents=True)
+    _archive_source_paths(
+        config_path,
+        json.dumps(str(codex)),
+        f'{{path = "{ag_root}", kind = "antigravity_root", label = "antigravity"}}',
+        f'{{path = "{claude_root}", kind = "claude_code", label = "claude"}}',
+    )
+    config = load_config(config_path)
+    init_backend(config)
+
+    live_codex = codex / "sessions/2026/08/19/codex-s1.jsonl"
+    _write_session(live_codex, "codex-s1", "turn one")
+    index_path = codex / "session_index.jsonl"
+    index_path.write_text('{"id":"codex-s1","thread_name":"keep local"}\n', encoding="utf-8")
+    assert archive_cycle(config, due_only=False, deep=True).status == "verified"
+
+    archived_codex = codex / "archived_sessions/codex-s1.jsonl"
+    shutil.copy2(live_codex, archived_codex)
+    expected_codex_bytes = archived_codex.read_bytes()
+    old = datetime(2026, 8, 1, tzinfo=UTC)
+    conv, transcript, artifact = _antigravity_session(ag_root, "ag-old", old)
+    expected_ag = {
+        p: p.read_bytes() for p in (conv, transcript, artifact)
+    }
+    claude_file = claude_root / "claude-old.jsonl"
+    claude_file.write_text(json.dumps({"timestamp": old.isoformat()}) + "\n", encoding="utf-8")
+    expected_claude_bytes = claude_file.read_bytes()
+    assert archive_cycle(config, due_only=False, deep=True).status == "verified"
+
+    # Simulate cold pruning of local session files while session_index.jsonl stays local.
+    live_codex.unlink()
+    archived_codex.unlink()
+    for p in (conv, transcript, artifact):
+        p.unlink()
+    claude_file.unlink()
+
+    args = ["--config", str(config_path), "archive"]
+    assert main([*args, "pull", "--in-place", "--client", "codex", "--session-id", "codex-s1", "--dry-run", "--json"]) == 0
+    codex_plan = json.loads(capsys.readouterr().out)
+    assert codex_plan["status"] == "planned"
+    assert codex_plan["file_count"] == 1
+    assert codex_plan["skipped_non_archived_files"] == 1
+    assert not archived_codex.exists()
+
+    assert main([*args, "pull", "--in-place", "--client", "codex", "--session-id", "codex-s1", "--json"]) == 0
+    codex_res = json.loads(capsys.readouterr().out)
+    assert codex_res["status"] == "verified"
+    assert codex_res["mode"] == "in_place"
+    assert codex_res["restored_files"] == 1
+    assert codex_res["skipped_non_archived_files"] == 1
+    assert archived_codex.read_bytes() == expected_codex_bytes
+    assert not live_codex.exists()
+
+    assert main([*args, "pull", "--in-place", "--client", "antigravity", "--session-id", "ag-old", "--json"]) == 0
+    ag_res = json.loads(capsys.readouterr().out)
+    assert ag_res["status"] == "verified"
+    assert ag_res["restored_files"] == 3
+    for p, content in expected_ag.items():
+        assert p.read_bytes() == content
+
+    assert main([*args, "pull", "--in-place", "--client", "claude", "--session-id", "claude-old", "--json"]) == 0
+    claude_res = json.loads(capsys.readouterr().out)
+    assert claude_res["status"] == "verified"
+    assert claude_res["restored_files"] == 1
+    assert claude_file.read_bytes() == expected_claude_bytes
+
+
+def test_archive_pull_in_place_fail_closed_boundaries(tmp_path: Path) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    home = codex.parent
+    ag_root = home / ".gemini/antigravity"
+    openclaw_root = home / ".openclaw"
+    _archive_source_paths(
+        config_path,
+        json.dumps(str(codex)),
+        f'{{path = "{ag_root}", kind = "antigravity_root", label = "antigravity"}}',
+        f'{{path = "{openclaw_root}", kind = "openclaw_root", label = "openclaw"}}',
+    )
+    config = load_config(config_path)
+    init_backend(config)
+
+    live_only = codex / "sessions/2026/08/19/live-only.jsonl"
+    _write_session(live_only, "live-only", "never archived")
+    archived_codex = codex / "archived_sessions/present.jsonl"
+    _write_session(archived_codex, "present-id", "still present locally")
+    old = datetime(2026, 8, 1, tzinfo=UTC)
+    conv, transcript, artifact = _antigravity_session(ag_root, "ag-link", old)
+    openclaw_cfg = openclaw_root / "openclaw.json"
+    openclaw_cfg.parent.mkdir(parents=True)
+    openclaw_cfg.write_text("{}\n", encoding="utf-8")
+    assert archive_cycle(config, due_only=False, deep=True).status == "verified"
+
+    with pytest.raises(ValueError, match="in-place restore is only supported"):
+        pull_archive(config, in_place=True, client="openclaw", session_id="openclaw:root")
+    with pytest.raises(ValueError, match="in-place restore is only supported"):
+        pull_archive(config, in_place=True, client="all", session_id="present-id")
+    with pytest.raises(ValueError, match="in-place restore is only supported"):
+        pull_archive(config, in_place=True, client="files", session_id="x")
+    with pytest.raises(ValueError, match="requires --session-id"):
+        pull_archive(config, in_place=True, client="codex")
+    with pytest.raises(ValueError, match="collision_policy='error'"):
+        pull_archive(config, in_place=True, client="codex", session_id="present-id", collision_policy="overwrite")
+    with pytest.raises(ValueError, match="current machine"):
+        pull_archive(config, in_place=True, client="codex", session_id="present-id", machine_id="other-machine")
+    with pytest.raises(ValueError, match="no archived_sessions member found"):
+        pull_archive(config, in_place=True, client="codex", session_id="live-only")
+
+    with pytest.raises(FileExistsError):
+        pull_archive(config, in_place=True, client="codex", session_id="present-id")
+    assert "still present locally" in archived_codex.read_text(encoding="utf-8")
+
+    # Symlink parent along target path must fail closed even after local files are pruned.
+    for p in (conv, transcript, artifact):
+        p.unlink()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    convs = ag_root / "conversations"
+    shutil.rmtree(convs)
+    convs.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink path is excluded"):
+        pull_archive(config, in_place=True, client="antigravity", session_id="ag-link")
