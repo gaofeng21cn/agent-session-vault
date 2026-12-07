@@ -347,6 +347,28 @@ agent-session-vault archive restore --plan /path/to/restore-plan.json --json
 Restore verifies archive membership, file checksums, and OpenClaw non-empty SQLite
 integrity (`PRAGMA quick_check(1)`), and writes to a separate staging directory.
 
+For fast recall, `archive pull` combines planning and verified restore into one command:
+
+```bash
+# 1-command staging recall (all clients, including OpenClaw SQLite)
+agent-session-vault archive pull \
+  --destination /path/to/restore-staging \
+  --client openclaw \
+  --session-id openclaw:state \
+  --json
+
+# Strict non-clobbering single-session in-place recall (Codex archived_sessions, Antigravity, or Claude Code)
+agent-session-vault archive pull \
+  --in-place \
+  --client antigravity \
+  --session-id <session-id> \
+  --json
+```
+
+`--in-place` rejects OpenClaw, `all`, `files`, missing `--session-id`, `--collision-policy overwrite`,
+existing local targets, symlinks, and cross-machine snapshots. For Codex it recalls only
+`archived_sessions` members and never modifies `sessions/` or `session_index.jsonl`.
+
 ## Local Pruning
 
 Session pruning and the cold-data cleanup below are destructive workflows. Ensure
@@ -419,6 +441,10 @@ agent-session-vault ops cold-plan --run-dir <run-directory> --decisions <run-dir
 agent-session-vault ops cold-pack --run-dir <run-directory> --json
 agent-session-vault ops cold-cleanup --run-dir <run-directory> --json
 ```
+
+`ops cold-*` (`session_gate`) accepts either a same-run `archive-maintenance` stage OR
+a recent verified standalone `archive-cycle` state (`archive-cycle-state.v1`) backed by
+verified NAS snapshot metadata and a matching `archive-cycle` NAS receipt with valid dedup counters.
 
 Inventory measures whole deliverables, session directories and run batches using
 the run time minus 30 days and the latest batch mtime, ctime or creation time. A

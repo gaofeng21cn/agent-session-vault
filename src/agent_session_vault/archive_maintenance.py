@@ -1,7 +1,7 @@
 """Scheduled session maintenance: one launch per stage, read-only reconciliation."""
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import fcntl
 import json
 import os
@@ -12,6 +12,7 @@ import time
 import uuid
 
 from .archive import sha256_file
+from .archive_backend import ArchiveBackendError
 from .archive_prune import load_prune_plan
 from .config import VaultConfig
 
@@ -149,16 +150,121 @@ def require_dedup_report(payload: dict) -> dict:
     return counters
 
 
-def session_gate(config: VaultConfig, run_dir: Path) -> dict:
+def _parse_iso_utc(raw: object, label: str) -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{label} is missing")
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{label} is not a valid ISO timestamp: {raw!r}") from exc
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _standalone_cycle_gate(config: VaultConfig, *, now: datetime | None = None) -> dict:
+    from .archive_ops import archive_backend
+
+    state_path = local_root(config) / "archive-cycle-state.json"
+    no_links(state_path)
+    if not state_path.is_file():
+        raise ValueError("no verified session maintenance or standalone archive-cycle state found")
+    state = read_json(state_path)
+    if state.get("schema_version") != "archive-cycle-state.v1":
+        raise ValueError("standalone archive-cycle state has unsupported schema_version")
+    machine_id = state.get("machine_id")
+    if not isinstance(machine_id, str) or not machine_id.strip():
+        raise ValueError("standalone archive-cycle state lacks valid machine_id")
+    machine_id_file = config.archive.machine_id_path.expanduser()
+    if machine_id_file.exists():
+        no_links(machine_id_file)
+        if not machine_id_file.is_file():
+            raise ValueError(f"configured machine_id_path is not a regular file: {machine_id_file}")
+        configured_machine_id = machine_id_file.read_text(encoding="utf-8").strip()
+        if configured_machine_id and machine_id != configured_machine_id:
+            raise ValueError("standalone archive-cycle machine_id does not match configured machine_id")
+    snapshot_ids = state.get("snapshot_ids")
+    if (
+        not isinstance(snapshot_ids, list)
+        or not snapshot_ids
+        or any(
+            not isinstance(sid, str) or not sid.strip() or "/" in sid or "\\" in sid or ".." in sid
+            for sid in snapshot_ids
+        )
+        or len(set(snapshot_ids)) != len(snapshot_ids)
+    ):
+        raise ValueError("standalone archive-cycle state lacks valid unique snapshot_ids")
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    verified_at = _parse_iso_utc(state.get("last_verified_at"), "standalone archive-cycle last_verified_at")
+    if verified_at > current + timedelta(minutes=5):
+        raise ValueError("standalone archive-cycle last_verified_at is in the future")
+    max_age = timedelta(days=max(config.archive.cadence_days, 1) + 7)
+    if current - verified_at > max_age:
+        raise ValueError(f"standalone archive-cycle state is stale (older than {max_age.days} days)")
+
+    backend = archive_backend(config)
+    backend.ensure_ready()
+    snapshot_dirs = {path.name: path for path in backend.iter_snapshot_dirs(machine_id=machine_id)}
+    for sid in snapshot_ids:
+        snapshot_dir = snapshot_dirs.get(sid)
+        if snapshot_dir is None:
+            raise ValueError(f"standalone archive-cycle snapshot is missing on archive root: {sid}")
+        try:
+            published = backend.load_verified_metadata(snapshot_dir)
+        except (ArchiveBackendError, OSError, ValueError) as exc:
+            raise ValueError(f"standalone archive-cycle snapshot metadata failed: {sid}: {exc}") from exc
+        if published.snapshot.machine_id != machine_id or published.snapshot.snapshot_id != sid:
+            raise ValueError(f"standalone archive-cycle snapshot identity mismatch: {sid}")
+
+    receipts_dir = backend.root / "receipts" / machine_id
+    no_links(receipts_dir)
+    if not receipts_dir.is_dir():
+        raise ValueError("standalone archive-cycle receipts directory is missing on archive root")
+    receipt_candidates = sorted(
+        (path for path in receipts_dir.glob("*.json") if not path.is_symlink() and path.is_file()),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    for receipt_path in receipt_candidates:
+        no_links(receipt_path)
+        try:
+            payload = read_json(receipt_path)
+        except (OSError, ValueError):
+            continue
+        if (
+            payload.get("operation") != "archive-cycle"
+            or payload.get("status") != "verified"
+            or payload.get("machine_id") != machine_id
+        ):
+            continue
+        details = payload.get("details")
+        if not isinstance(details, dict) or details.get("snapshot_ids") != snapshot_ids:
+            continue
+        dedup = require_dedup_report(details)
+        return {
+            "status": "standalone_cycle_verified",
+            "source": "archive-cycle-state.v1",
+            "machine_id": machine_id,
+            "last_verified_at": state["last_verified_at"],
+            "snapshot_ids": snapshot_ids,
+            "receipt_path": str(receipt_path),
+            "dedup": dedup,
+        }
+    raise ValueError("standalone archive-cycle lacks a matching verified NAS receipt with valid dedup counters")
+
+
+def session_gate(config: VaultConfig, run_dir: Path, *, now: datetime | None = None) -> dict:
     run_directory(config, run_dir)
-    session = require_stage(run_dir, "archive-maintenance", "session_verified")
-    if session.get("run_id") != run_dir.name:
-        raise ValueError("session maintenance record belongs to another run")
-    cycle = require_stage(run_dir, "archive-cycle", "verified")
-    if not isinstance(cycle.get("snapshot_ids"), list) or not cycle["snapshot_ids"]:
-        raise ValueError("archive cycle lacks verified snapshot ids; stop before deletion")
-    require_dedup_report(cycle)
-    return session
+    if (run_dir / "archive-maintenance.launch.json").exists() or (run_dir / "archive-cycle.launch.json").exists():
+        session = require_stage(run_dir, "archive-maintenance", "session_verified")
+        if session.get("run_id") != run_dir.name:
+            raise ValueError("session maintenance record belongs to another run")
+        cycle = require_stage(run_dir, "archive-cycle", "verified")
+        if not isinstance(cycle.get("snapshot_ids"), list) or not cycle["snapshot_ids"]:
+            raise ValueError("archive cycle lacks verified snapshot ids; stop before deletion")
+        require_dedup_report(cycle)
+        return session
+    return _standalone_cycle_gate(config, now=now)
 
 
 def _stage(config: VaultConfig, run_dir: Path, name: str, arguments: list[str]) -> dict:

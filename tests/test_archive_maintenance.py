@@ -11,6 +11,8 @@ import time
 import pytest
 
 from agent_session_vault import archive_maintenance as maintenance
+from agent_session_vault import cold_archive
+from agent_session_vault.archive_ops import archive_cycle, init_backend
 from agent_session_vault.archive_prune import PrunePlan, _plan_digest, prune_plan_payload, write_prune_plan
 
 
@@ -267,4 +269,76 @@ def test_session_gate_rejects_missing_or_inconsistent_dedup_counters(environment
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="inconsistent"):
+        maintenance.session_gate(config, run_dir)
+
+
+def test_standalone_session_gate_verifies_cycle_state_nas_snapshot_and_receipt(environment, monkeypatch):
+    config, run_dir = environment
+    archived = config.paths.home / ".codex/archived_sessions/codex-one.jsonl"
+    archived.parent.mkdir(parents=True)
+    archived.write_text('{"type":"session_meta","payload":{"id":"codex-one"}}\n', encoding="utf-8")
+    init_backend(config)
+    cycle = archive_cycle(config, due_only=False, deep=True)
+    assert cycle.status == "verified"
+
+    gate = maintenance.session_gate(config, run_dir)
+    assert gate["status"] == "standalone_cycle_verified"
+    assert gate["snapshot_ids"] == list(cycle.snapshot_ids)
+    assert gate["receipt_path"] == cycle.receipt_path
+
+    monkeypatch.setattr(cold_archive, "preflight", lambda _: {"status": "ready"})
+    measured = cold_archive.inventory(config, run_dir)
+    assert measured["status"] == "measured"
+
+
+def test_standalone_session_gate_rejects_missing_stale_mismatch_or_tampered_evidence(environment):
+    config, run_dir = environment
+    archived = config.paths.home / ".codex/archived_sessions/codex-one.jsonl"
+    archived.parent.mkdir(parents=True)
+    archived.write_text('{"type":"session_meta","payload":{"id":"codex-one"}}\n', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="no verified session maintenance"):
+        maintenance.session_gate(config, run_dir)
+
+    init_backend(config)
+    cycle = archive_cycle(config, due_only=False, deep=True)
+    assert cycle.status == "verified"
+
+    state_path = maintenance.local_root(config) / "archive-cycle-state.json"
+    original_state = maintenance.read_json(state_path)
+    verified_at = datetime.fromisoformat(original_state["last_verified_at"])
+
+    with pytest.raises(ValueError, match="stale"):
+        maintenance.session_gate(config, run_dir, now=verified_at + timedelta(days=config.archive.cadence_days + 8))
+    with pytest.raises(ValueError, match="future"):
+        maintenance.session_gate(config, run_dir, now=verified_at - timedelta(hours=1))
+
+    machine_id_file = config.archive.machine_id_path.expanduser()
+    original_mid = machine_id_file.read_text(encoding="utf-8")
+    machine_id_file.write_text("other-machine-id\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="machine_id"):
+        maintenance.session_gate(config, run_dir)
+    machine_id_file.write_text(original_mid, encoding="utf-8")
+
+    manifest_path = config.archive.root / "snapshots" / cycle.machine_id / cycle.snapshot_ids[0] / "manifest.json"
+    original_manifest = manifest_path.read_text(encoding="utf-8")
+    manifest_path.write_text(original_manifest.replace("codex-one.jsonl", "tampered.jsonl"), encoding="utf-8")
+    with pytest.raises(ValueError, match="metadata failed"):
+        maintenance.session_gate(config, run_dir)
+    manifest_path.write_text(original_manifest, encoding="utf-8")
+
+    receipt_path = Path(cycle.receipt_path)
+    original_receipt = maintenance.read_json(receipt_path)
+    bad_receipt = {**original_receipt, "details": {**original_receipt["details"], "dedup": {**zero_dedup(), "reused_files": 99}}}
+    receipt_path.write_text(json.dumps(bad_receipt) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="inconsistent"):
+        maintenance.session_gate(config, run_dir)
+
+    receipt_path.unlink()
+    with pytest.raises(ValueError, match="matching verified NAS receipt"):
+        maintenance.session_gate(config, run_dir)
+
+    committed = config.archive.root / "snapshots" / cycle.machine_id / cycle.snapshot_ids[0] / "COMMITTED"
+    committed.unlink()
+    with pytest.raises(ValueError, match="snapshot is missing"):
         maintenance.session_gate(config, run_dir)
