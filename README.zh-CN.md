@@ -18,6 +18,14 @@ OPL Session Vault v0.1.8 从已批准的 OPL Fleet 节点生成轻量用量投�
 
 同一文件系统支持硬链接时，快照暂存走零拷贝路径，无法链接时回退到复制。Codex 投影以流式方式读取 `.jsonl.gz` 和 `.jsonl.zst` 压缩会话。
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/agent-session-vault-overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/agent-session-vault-overview.png" />
+    <img src="assets/branding/agent-session-vault-overview.png" alt="OPL Session Vault 会话统计与归档总览" width="100%" />
+  </picture>
+</p>
+
 ## 职责
 
 | 负责人 | 职责 |

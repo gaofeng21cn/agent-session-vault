@@ -18,6 +18,14 @@ The full-fidelity archive preserves original payloads byte for byte. Codex and t
 
 Snapshot staging uses zero-copy hardlinks on the same filesystem where supported and falls back to copying. Codex projections stream compressed `.jsonl.gz` and `.jsonl.zst` sessions.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/agent-session-vault-overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/agent-session-vault-overview.png" />
+    <img src="assets/branding/agent-session-vault-overview.png" alt="OPL Session Vault analytics & archive overview" width="100%" />
+  </picture>
+</p>
+
 ## Responsibilities
 
 | Owner | Responsibility |
