@@ -586,13 +586,16 @@ def archive_cycle(
             dedup = _read_state(built.staging_root / "dedup.json") or built.dedup
             snapshot_ids = tuple(item.snapshot.snapshot_id for item in published)
             phase = "snapshot_verify"
-            last_index = len(published) - 1
+            last_restic_index = max(
+                (idx for idx, item in enumerate(published) if item.snapshot.restic_snapshot_id),
+                default=-1,
+            )
             verifications = tuple(
                 verify_snapshot(
                     config,
                     item.snapshot.snapshot_id,
                     deep=deep,
-                    run_repo_check=(deep and idx == last_index),
+                    run_repo_check=(deep and idx == last_restic_index),
                 )
                 for idx, item in enumerate(published)
             )
