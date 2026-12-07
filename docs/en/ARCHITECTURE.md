@@ -136,7 +136,7 @@ inputs and the searchable archive.
 
 The archive scans the session and index files of Codex sources, the conversation
 and brain files of explicitly configured Antigravity roots, Claude Code JSONL
-files, and explicitly configured file trees. It identifies a source by stable
+files, explicitly configured OpenClaw roots, and explicitly configured file trees. It identifies a source by stable
 machine identity and source root, stores all payloads inside a single `restic`
 repository (`<archive.root>/repo`) with content-defined chunk deduplication,
 zstd compression, authenticated encryption, and native repository locking,
@@ -153,6 +153,20 @@ logs, reading the first line and up to 64 KiB at the end. Claude Code scans
 regular non-symlink `.jsonl` files recursively, deriving the session ID from
 the filename stem and times from JSONL edges. Both fall back to file mtime
 for missing times.
+
+OpenClaw (`openclaw_root`) scans regular non-symlink files under the root while
+excluding runtime/tool/transient directories (`tools`, `deployment`, `tmp`,
+`models`, `browser`, `npm`, `cache`, `locks`, `logs`, and nested `node_modules`,
+`.tmp`, `tmp`, `thread-writer-locks`, `__pycache__`, `.venv`, `.git`), `.DS_Store`,
+SQLite sidecars (`-wal`, `-shm`, `-journal`), and lock/seal/socket files.
+Live SQLite databases (`.sqlite`, `.sqlite3`, `.db`, `.db3`) are captured via
+read-only online `sqlite3.backup()`, normalized to `PRAGMA journal_mode=DELETE`,
+and fail-closed verified with `PRAGMA quick_check(1)` so restored `.sqlite`
+files are self-contained and immediately readable without `-wal`/`-shm` sidecars.
+OpenClaw records are indexed by unit (`agent:<name>` under `agents/`, `openclaw:root`
+for root files, or `openclaw:<top-dir>` otherwise), deriving event bounds from
+`openclaw-agent.sqlite` `transcript_events` when present and falling back to
+effective filesystem mtime.
 
 Ordinary archive cycles do not rewrite or delete existing history. Deep
 verification checks committed manifest checksums, `restic ls` member presence
@@ -187,8 +201,8 @@ and apply time:
 - unchanged official Tokscale preview before and after deletion.
 
 Antigravity pruning admits complete sessions per source and rechecks group
-membership before deleting. Claude Code and file trees support archive and
-staging restore only.
+membership before deleting. Claude Code, OpenClaw, and file trees support
+archive and staging restore only.
 
 No snapshot, stable mirror, projection, or successful test alone authorizes
 deletion.

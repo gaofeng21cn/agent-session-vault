@@ -108,7 +108,7 @@ stable 层把投影 imports、受管 extras、Vault 配置和 Tokscale custom pr
 ## 完整归档
 
 archive 扫描 Codex 来源的会话和索引文件、显式配置的 Antigravity 来源的对话及 brain 文件、
-Claude Code JSONL 文件，以及显式配置的 file tree。
+Claude Code JSONL 文件、显式配置的 OpenClaw 来源，以及显式配置的 file tree。
 它用稳定 machine identity 与 source root 标识来源，把全部文件内容存入单一 `restic` 仓库
 （`<archive.root>/repo`），由 `restic` 原生提供内容分块去重（CDC）、zstd 压缩、认证加密与并发锁；
 Vault 侧发布绑定 `restic_snapshot_id` 的已校验 snapshot manifest，并生成 catalog segment
@@ -120,6 +120,16 @@ Antigravity 归档 `conversations/` 下直属的非 symlink 普通文件（`.pb`
 记录归档，并保留在本机。Antigravity 从 transcript 日志两端的 `created_at` 提取时间，读取首行
 与末尾最多 64 KiB。Claude Code 递归扫描非 symlink 的普通 `.jsonl` 文件，以不带扩展名的文件名为
 会话 ID，从 JSONL 首尾提取时间。两者缺少时间时都回退到文件 mtime。
+
+OpenClaw（`openclaw_root`）扫描根目录下的非 symlink 普通文件，排除工具/部署/缓存/锁与临时目录
+（顶层 `tools`、`deployment`、`tmp`、`models`、`browser`、`npm`、`cache`、`locks`、`logs`，
+以及任意层级的 `node_modules`、`.tmp`、`tmp`、`thread-writer-locks`、`__pycache__`、`.venv`、
+`.git`）、`.DS_Store`、SQLite sidecar（`-wal`、`-shm`、`-journal`）和锁/seal/socket 文件。
+在线 SQLite 数据库（`.sqlite`、`.sqlite3`、`.db`、`.db3`）通过只读在线 `sqlite3.backup()` 捕获，
+转换为 `PRAGMA journal_mode=DELETE` 并执行 fail-closed `PRAGMA quick_check(1)` 校验，确保归档及
+恢复后的单文件独立可读、无需 `-wal`/`-shm`。OpenClaw 记录按逻辑单元建立索引（`agents/` 下为
+`agent:<name>`、根目录直属文件为 `openclaw:root`，其余为 `openclaw:<顶层目录>`），对
+`openclaw-agent.sqlite` 优先提取 `transcript_events` 时间范围并回退到有效文件 mtime。
 
 普通归档周期不重写或删除已有历史。深度校验同时验证已提交 manifest checksum、`restic ls` 成员
 存在性与字节长度，以及 `restic check --read-data` 数据包完整性。cycle 回执分别记录逻辑文件复用
@@ -145,8 +155,8 @@ Antigravity 归档 `conversations/` 下直属的非 symlink 普通文件（`.pb`
 - 不与 live session 或外部 hard link 共享；
 - 删除前后的 Tokscale 官方 preview 保持一致。
 
-Antigravity 按 source 接纳完整会话，删除前再次核对会话成员。Claude Code 和 file tree 仅支持归档
-和 staging 恢复。
+Antigravity 按 source 接纳完整会话，删除前再次核对会话成员。Claude Code、OpenClaw 和
+file tree 仅支持归档和 staging 恢复。
 
 任何单独的 snapshot、stable mirror、projection 或成功测试都不能授权删除。
 

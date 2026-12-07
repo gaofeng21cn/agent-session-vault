@@ -15,6 +15,7 @@ from .archive_backend import _member_from_record
 from .archive_catalog import query_catalog
 from .archive_model import ArchiveFileRecord, CatalogEntry, RestorePlan, payload_sha256, validate_relative_path
 from .archive_ops import archive_backend
+from .archive_sources import _is_openclaw_sqlite, _verify_sqlite_file
 from .config import VaultConfig
 
 
@@ -135,6 +136,7 @@ def restore_plan(config: VaultConfig, plan: RestorePlan) -> dict[str, object]:
         grouped[restic_id].append((entry, record, member, target))
 
     restored: list[dict[str, object]] = []
+    sqlite_verified = 0
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="asv-restic-restore-") as staging_dir:
         staging_root = Path(staging_dir)
@@ -149,6 +151,13 @@ def restore_plan(config: VaultConfig, plan: RestorePlan) -> dict[str, object]:
                 actual = (extracted.stat().st_size, sha256_file(extracted))
                 if actual != (entry.bytes, entry.sha256):
                     raise ValueError(f"restored member checksum mismatch: {entry.path}")
+                if (
+                    entry.client == "openclaw"
+                    and (entry.parse_status == "sqlite" or _is_openclaw_sqlite(extracted))
+                    and entry.bytes > 0
+                ):
+                    _verify_sqlite_file(extracted)
+                    sqlite_verified += 1
                 target.parent.mkdir(parents=True, exist_ok=True)
                 temporary = target.with_name(f".{target.name}.{os.getpid()}.restore")
                 try:
@@ -164,6 +173,7 @@ def restore_plan(config: VaultConfig, plan: RestorePlan) -> dict[str, object]:
         "plan_id": plan.plan_id,
         "destination": str(destination),
         "restored_files": len(restored),
+        "sqlite_verified_files": sqlite_verified,
         "restored": restored,
     }
 

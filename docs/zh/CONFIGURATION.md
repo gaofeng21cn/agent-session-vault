@@ -52,8 +52,8 @@ source_paths = ["~/.codex", "~/workspace/project/.codex"]
 ```
 
 显式列表取代自动发现。table 条目必须提供 `path`，可以指定 `label`。
-`kind` 支持 `codex_home`（默认）、`project_root`、`antigravity_root`、`claude_code`
-和 `file_tree`。来源可以设置非负整数 `cold_age_days`。Antigravity 将它用于裁剪和
+`kind` 支持 `codex_home`（默认）、`project_root`、`antigravity_root`、`claude_code`、
+`openclaw_root` 和 `file_tree`。来源可以设置非负整数 `cold_age_days`。Antigravity 将它用于裁剪和
 `--due-only`，省略时沿用 `[archive].cold_age_days`。
 
 ```toml
@@ -65,13 +65,16 @@ source_paths = [
   { path = "~/.gemini/antigravity-cli", kind = "antigravity_root" },
   { path = "~/.gemini/antigravity-ide", kind = "antigravity_root" },
   { path = "~/.claude/projects", kind = "claude_code" },
+  { path = "~/.openclaw", kind = "openclaw_root", label = "openclaw" },
 ]
 ```
 
 每个 Antigravity 来源使用 `client = "antigravity"` 建立索引。位于 `<home>/.gemini`
 下的来源保留 `.gemini/<相对路径>`，其他来源使用 `antigravity/<label 或根目录名>`。
 Claude Code 使用 `client = "claude"`，位于 `<home>/.claude` 下时保留 `.claude/<相对路径>`，
-其他来源使用 `claude/<label 或根目录名>`。
+其他来源使用 `claude/<label 或根目录名>`。OpenClaw 来源使用 `client = "openclaw"`，
+位于 `<home>/.openclaw` 本身或其子目录下时保留 `.openclaw/<相对路径>`，其他来源使用
+`openclaw/<label 或根目录名>`。
 
 显式配置 `kind = "file_tree"` 时，会将来源下所有非 symlink 普通文件作为
 `client = "files"` 的不透明记录归档，用于将历史配套文件一次性整合到同一种经过验证的

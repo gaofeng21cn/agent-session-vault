@@ -27,4 +27,5 @@ require_quiescent_for_prune = true
 #   { path = "~/.gemini/antigravity-cli", kind = "antigravity_root" },
 #   { path = "~/.gemini/antigravity-ide", kind = "antigravity_root" },
 #   { path = "~/.claude/projects", kind = "claude_code" },
+#   { path = "~/.openclaw", kind = "openclaw_root", label = "openclaw" },
 # ]

@@ -66,7 +66,7 @@ Tokscale 只读取 Vault 准备的一份受管 projection 和 managed extras，�
 默认 stable profile 是统计恢复层，不是日常读取面。只有用户明确要求完整换机会话副本，并且
 客户端写入已停止时，才使用 `storage mirror-stable --include-live-sessions`。
 
-完整 archive 使用独立的 snapshot 和 catalog。Codex、Antigravity、Claude Code 与 file tree
+完整 archive 使用独立的 snapshot 和 catalog。Codex、Antigravity、Claude Code、OpenClaw 与 file tree
 共享同一归档流程，来源配置见 [CONFIGURATION](../../docs/zh/CONFIGURATION.md#archive)。
 `archive list` 和 `archive plan-restore` 默认查询 Codex，可用 `--client all` 跨客户端查询。
 `archive-cycle` 负责 snapshot、publish 和 deep verify。
@@ -85,7 +85,7 @@ Tokscale 只读取 Vault 准备的一份受管 projection 和 managed extras，�
 只有用户明确目标是释放本机磁盘，或存在已授权的周期任务时，才能进入裁剪。必须先生成并审阅
 带 digest 的 plan。计划与执行必须核对 deep-verified archive、stable imports coverage 和硬链接，
 并验证删除前后官方 Tokscale preview 一致。Codex 按既有规则核对 projection。Antigravity 按整组
-会话检查冷度和成员，Claude Code 与 file tree 仅做归档和 staging 恢复。
+会话检查冷度和成员，Claude Code、OpenClaw 与 file tree 仅做归档和 staging 恢复。
 
 任一校验失败或状态改变时都停止并报告；不得改用 `rm`、移动 source 或绕过 plan。
 新计划为空只跳过会话 prune-apply；已授权的冷数据阶段仍可继续。

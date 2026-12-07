@@ -429,7 +429,7 @@ def build_prune_plan(
     repo_checked = False
 
     for source in scan.sources:
-        if source.source.client in {"claude", "files"}:
+        if source.source.client in {"claude", "openclaw", "files"}:
             skipped["client_archive_only"] += len(source.files)
             continue
         latest = _latest_manifest(backend, source.source.source_id)

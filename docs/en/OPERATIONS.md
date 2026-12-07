@@ -199,11 +199,12 @@ agent-session-vault ops archive-cycle --due-only --deep --json
 ```
 
 `--due-only` starts a cycle early when a Codex `archived_sessions` file
-is new or changed, or when a nonempty Antigravity source has no deep-verified
-snapshot. Once the Antigravity source has a snapshot, a new or changed file
+is new or changed, when a nonempty Antigravity or OpenClaw source has no
+deep-verified snapshot, or when an existing OpenClaw source's latest snapshot
+fails deep verification. Once the Antigravity source has a snapshot, a new or changed file
 triggers a cycle when both its mtime and session end meet the source's cold
-threshold. Coverage is measured against the source's latest deep-verified
-snapshot. Other runs follow `cadence_days`.
+threshold. Subsequent OpenClaw runs follow `cadence_days`. Coverage is measured
+against the source's latest deep-verified snapshot. Other runs follow `cadence_days`.
 
 The cycle scans configured archive sources, backs up captured files into the
 `restic` repository (`<archive.root>/repo`), commits authenticated snapshot
@@ -277,10 +278,14 @@ before capture is resolved only to the exact archived filename and recorded as
 a `relocated-during-capture` warning.
 
 Antigravity capture copies SQLite files and their sidecars, as well as files
-modified in the last 300 seconds. Older non-SQLite files use same-volume
-hard links when available and fall back to copies on link failure. A linked
+modified in the last 24 hours. Older non-SQLite files use same-volume
+hard links when available and fall back to copies on link failure. OpenClaw
+capture creates consistent standalone copies of live SQLite databases via
+read-only `sqlite3.backup()` normalized with `PRAGMA journal_mode=DELETE` and
+verified by `PRAGMA quick_check(1)`, copies recent non-SQLite files within 24 hours,
+and hardlinks older static non-SQLite files when available. A linked
 member shares its inode with the live file until staging is removed. Publication
-checks the Antigravity staged checksums before committing the manifest.
+checks Antigravity and OpenClaw staged checksums before committing the manifest.
 
 Snapshot construction or publish failures return terminal JSON with
 `status: "failed"`, failing phase `reason`, `error`, and the exact
@@ -313,7 +318,7 @@ agent-session-vault archive list --client antigravity --session-id <session-id> 
 ```
 
 Both `archive list` and `archive plan-restore` default to `--client codex`.
-Choose `antigravity`, `claude`, or `files` to filter by client, or use
+Choose `antigravity`, `claude`, `openclaw`, or `files` to filter by client, or use
 `--client all` to query or plan across clients.
 
 For a one-time historical import, use a separate configuration with explicit
@@ -339,8 +344,8 @@ agent-session-vault archive plan-restore \
 agent-session-vault archive restore --plan /path/to/restore-plan.json --json
 ```
 
-Restore verifies archive membership and file checksums and writes to a separate
-staging directory.
+Restore verifies archive membership, file checksums, and OpenClaw non-empty SQLite
+integrity (`PRAGMA quick_check(1)`), and writes to a separate staging directory.
 
 ## Local Pruning
 
@@ -370,7 +375,7 @@ the session end and the `brain/<session-id>` directory mtime must meet the
 cold threshold. An unstable warning for that session, a symlink, or a file
 with more than one hard link excludes the whole session. The stable imports
 mirror and Tokscale dry-run provide analytics evidence for Antigravity.
-Claude Code and file trees are archive and restore sources.
+Claude Code, OpenClaw, and file trees are archive and restore sources.
 
 Apply rechecks the digest, source metadata and checksums, archive snapshots,
 stable coverage, Tokscale dry-run and Antigravity group membership before
