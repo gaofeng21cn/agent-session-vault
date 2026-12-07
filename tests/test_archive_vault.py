@@ -326,7 +326,7 @@ def test_antigravity_prune_admits_only_complete_cold_sessions(tmp_path: Path, mo
         return _preview(config)
 
     with monkeypatch.context() as patch:
-        def fail_deep_check(backend, snapshot_dir, *, deep):
+        def fail_deep_check(backend, snapshot_dir, *, deep, run_repo_check=True):
             assert deep
             return {"status": "failed"}
 
@@ -1041,3 +1041,48 @@ def test_prune_apply_refuses_source_changed_after_plan(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="metadata changed|checksum changed"):
         apply_prune_plan(config, plan, preview_runner=_preview)
     assert old.exists()
+
+
+def test_multi_source_prune_and_due_check_run_repo_check_once(tmp_path: Path, monkeypatch) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    ide_root = codex.parent / ".gemini/antigravity-ide"
+    cli_root = codex.parent / ".gemini/antigravity-cli"
+    ide_root.mkdir(parents=True)
+    cli_root.mkdir(parents=True)
+    _archive_source_paths(
+        config_path,
+        f'{{path = "{ide_root}", kind = "antigravity_root", label = "ide", cold_age_days = 1}}',
+        f'{{path = "{cli_root}", kind = "antigravity_root", label = "cli", cold_age_days = 1}}',
+    )
+    now = datetime(2026, 9, 20, tzinfo=UTC)
+    cold = now - timedelta(days=5)
+    _antigravity_session(ide_root, "ide-old", cold)
+    _antigravity_session(cli_root, "cli-old", cold)
+    config = load_config(config_path)
+    init_backend(config)
+    machine_id = _current_machine_id(config)
+    assert archive_cycle(config, due_only=False, deep=True).status == "verified"
+    config.paths.import_root.mkdir()
+    assert mirror_stable_layer(config).status == "verified"
+
+    original_verify = archive_ops.ResticArchiveBackend.verify_snapshot
+    calls: list[tuple[bool, bool]] = []
+
+    def record_verify(backend, snapshot_dir, *, deep=False, run_repo_check=True):
+        calls.append((deep, run_repo_check))
+        return original_verify(backend, snapshot_dir, deep=deep, run_repo_check=run_repo_check)
+
+    monkeypatch.setattr(archive_ops.ResticArchiveBackend, "verify_snapshot", record_verify)
+
+    assert not archive_ops._has_uncovered_archived_sessions(config, machine_id)
+    assert calls == [(True, True), (True, False)]
+
+    calls.clear()
+    plan = build_prune_plan(config, now=now, preview_runner=_preview)
+    assert calls == [(True, True), (True, False)]
+    assert {entry.session_id for entry in plan.entries} == {"ide-old", "cli-old"}
+
+    calls.clear()
+    result = apply_prune_plan(config, plan, preview_runner=_preview)
+    assert result["status"] == "verified"
+    assert calls == [(True, True), (True, False)]

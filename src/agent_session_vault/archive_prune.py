@@ -425,6 +425,8 @@ def build_prune_plan(
     cutoff = now - timedelta(days=config.archive.cold_age_days)
     skipped: Counter[str] = Counter()
     entries: list[PruneEntry] = []
+    snapshot_dirs = {path.name: path for path in backend.iter_snapshot_dirs()}
+    repo_checked = False
 
     for source in scan.sources:
         if source.source.client in {"claude", "files"}:
@@ -435,12 +437,19 @@ def build_prune_plan(
             skipped["snapshot_missing"] += len(source.files)
             continue
         snapshot, manifest = latest
+        snapshot_dir = snapshot_dirs.get(snapshot.snapshot_id)
+        if snapshot_dir is None:
+            raise ValueError(f"latest archive snapshot is missing: {snapshot.snapshot_id}")
         verification = backend.verify_snapshot(
-            next(path for path in backend.iter_snapshot_dirs() if path.name == snapshot.snapshot_id),
+            snapshot_dir,
             deep=True,
+            run_repo_check=not repo_checked,
         )
         if verification.get("status") != "verified":
             raise ValueError(f"latest archive snapshot is not deeply verified: {snapshot.snapshot_id}")
+        repo_check = verification.get("repo_check")
+        if isinstance(repo_check, dict) and repo_check.get("ok"):
+            repo_checked = True
         manifest_files = {record.path: record for record in manifest.files}
         if source.source.client == "antigravity":
             source_cutoff = cutoff if source.cold_age_days is None else now - timedelta(days=source.cold_age_days)
@@ -568,13 +577,17 @@ def _verify_entry(entry: PruneEntry) -> None:
 def _verify_plan_snapshots(config: VaultConfig, plan: PrunePlan) -> dict[str, Path]:
     backend = archive_backend(config)
     snapshot_dirs = {path.name: path for path in backend.iter_snapshot_dirs()}
+    repo_checked = False
     for snapshot_id in sorted({entry.snapshot_id for entry in plan.entries}):
         snapshot_dir = snapshot_dirs.get(snapshot_id)
         if snapshot_dir is None:
             raise ValueError(f"prune snapshot is missing: {snapshot_id}")
-        verification = backend.verify_snapshot(snapshot_dir, deep=True)
+        verification = backend.verify_snapshot(snapshot_dir, deep=True, run_repo_check=not repo_checked)
         if verification.get("status") != "verified":
             raise ValueError(f"prune snapshot is no longer deeply verified: {snapshot_id}")
+        repo_check = verification.get("repo_check")
+        if isinstance(repo_check, dict) and repo_check.get("ok"):
+            repo_checked = True
     return snapshot_dirs
 
 
