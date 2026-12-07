@@ -8,7 +8,7 @@ invariants. It does not define configuration fields or operating procedures.
 | Component | Owns | Does not own |
 | --- | --- | --- |
 | OPL Fleet | Approved node inventory, controller identity, routes, admission, job dispatch, artifact return | Projection semantics, Tokscale submission, archive contents |
-| Agent Session Vault | Projection format and state, imported analytics history, managed Tokscale environment, stable recovery copies, Codex archive lifecycle | Fleet inventory, live client state, provider billing truth |
+| Agent Session Vault | Projection format and state, imported analytics history, managed Tokscale environment, stable recovery copies, multi-client archive lifecycle | Fleet inventory, live client state, provider billing truth |
 | Tokscale | Usage calculation, official preview, external submission | Cross-machine discovery, source collection, archive lifecycle |
 | Codex, Gemini CLI, OpenClaw, Antigravity IDE, ZCode | Authoritative live session roots and APIs | Analytics projection and Vault archive state |
 
@@ -114,7 +114,7 @@ full conversation backup.
 | Managed local extras | Explicit append-only Codex ingestion | Yes | Vault-managed namespace only |
 | Stable analytics | Packed, verified recovery copy of analytics and control files | No | Restore to a separate destination |
 | Optional stable migration profile | Explicit copy of live session roots for machine migration | No | Requires quiescent clients; no live merge |
-| Full-fidelity Codex archive | Immutable objects, snapshots, catalog, verification, and receipts | No | Can authorize plan-driven pruning only with all other evidence |
+| Full-fidelity archive | Immutable objects, snapshots, catalog, verification, and receipts | No | Can authorize plan-driven pruning only with all other evidence |
 
 Cloud-synced or NAS directories may host stable or archive data, but storage
 location does not make them a live client root.
@@ -130,17 +130,29 @@ verified manifest binding each item's `source_manifest_fingerprint` and
 
 This layer protects analytics continuity. Its optional live-session profile is
 an explicit migration copy and remains separate from both routine Tokscale
-inputs and the searchable Codex archive.
+inputs and the searchable archive.
 
 ## Full-Fidelity Archive
 
-The archive scans only configured Codex sources (or explicit `file_tree`
-sources) and allowed session/index files. It identifies a source by stable
+The archive scans the session and index files of Codex sources, the conversation
+and brain files of explicitly configured Antigravity roots, Claude Code JSONL
+files, and explicitly configured file trees. It identifies a source by stable
 machine identity and source root, stores all payloads inside a single `restic`
 repository (`<archive.root>/repo`) with content-defined chunk deduplication,
 zstd compression, authenticated encryption, and native repository locking,
 publishes authenticated snapshot manifests binding each `restic_snapshot_id`,
 and builds catalog segments for fast offline query and staging restore.
+
+Antigravity stores regular non-symlink `.pb`, `.db`, `.db-wal`, and
+`.db-shm` files directly under `conversations/` and regular non-symlink
+files under `brain/`, excluding `brain/tempmediaStorage`. Conversation
+filenames and `brain/<session-id>/` identify the session. Standalone regular
+files directly under `brain/` are opaque archive records retained locally.
+Antigravity derives times from `created_at` at the edges of the transcript
+logs, reading the first line and up to 64 KiB at the end. Claude Code scans
+regular non-symlink `.jsonl` files recursively, deriving the session ID from
+the filename stem and times from JSONL edges. Both fall back to file mtime
+for missing times.
 
 Ordinary archive cycles do not rewrite or delete existing history. Deep
 verification checks committed manifest checksums, `restic ls` member presence
@@ -169,10 +181,14 @@ and apply time:
 
 - current source identity, metadata, and checksums;
 - deep verification of the referenced archive snapshots;
-- current projection coverage for every candidate;
+- current projection coverage for ordinary Codex JSONL candidates;
 - a verified stable mirror covering projection imports;
 - no live-session or external hard-link sharing;
 - unchanged official Tokscale preview before and after deletion.
+
+Antigravity pruning admits complete sessions per source and rechecks group
+membership before deleting. Claude Code and file trees support archive and
+staging restore only.
 
 No snapshot, stable mirror, projection, or successful test alone authorizes
 deletion.
@@ -182,8 +198,8 @@ deletion.
 - Maintaining machine inventory, routes, or artifact transport
 - Offering multiple selectable Tokscale views
 - Patching Tokscale or client upstreams
-- Enabling Antigravity CLI or DeepSeek Harness before their source format is
-  available in the current official Tokscale package and approved here
+- Adding Antigravity CLI or DeepSeek Harness to Tokscale projections before the
+  current official Tokscale package supports the source format and Vault approves it
 - Treating provider billing as a Vault calculation
-- Restoring directly into a live Codex home
+- Restoring directly into live client roots
 - Keeping compatibility commands for retired workflows

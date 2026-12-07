@@ -31,17 +31,17 @@
 | 字段 | 默认值 | 约束与含义 |
 | --- | --- | --- |
 | `root` | `<home>/agent-session-vault/archive` | 承载 `restic` 仓库（`repo/`）、snapshot manifest、catalog segment 和 receipt 的文件系统或已挂载 NAS root |
-| `cadence_days` | `14` | 正整数；当历史 session 已被最新 deep-verified snapshot 覆盖时，控制 `archive-cycle --due-only` 的保底周期；未覆盖的 `archived_sessions` 文件会立即触发归档 |
-| `cold_age_days` | `30` | 非负整数，用于筛选可进入 prune plan 的本机冷归档会话 |
+| `cadence_days` | `14` | 正整数，控制 `archive-cycle --due-only` 的保底周期。见[提前触发条件](OPERATIONS.md#完整归档) |
+| `cold_age_days` | `30` | 非负整数，用于本机裁剪资格，也是 Antigravity 在 `--due-only` 下的默认冷文件阈值 |
 | `staging_root` | `<home>/.cache/agent-session-vault/archive-staging` | snapshot 构建目录与本机 `restic` 缓存；`archive-cycle` 在全部来源验证通过后删除自己创建的 cycle 子目录，验证未完成时保留供诊断 |
 | `machine_id_path` | `<home>/.config/agent-session-vault/machine-id` | 本机生成且稳定保存的 archive identity |
 | `password_file` | `<home>/.config/agent-session-vault/restic-password` | 本机 `0600` 权限的 `restic` 仓库密钥文件（未设置 `RESTIC_PASSWORD` / `RESTIC_PASSWORD_FILE` / `RESTIC_PASSWORD_COMMAND` 环境变量时，在首次 `archive init` 或 `storage mirror-stable` 时自动创建；绝不写入 archive 或 stable 根目录内） |
 | `source_paths` | 自动发现 | 显式归档 source root，规则见下文 |
-| `require_quiescent_for_prune` | `true` | source 在扫描过程中变化时拒绝生成 prune plan |
+| `require_quiescent_for_prune` | `true` | Codex 来源出现扫描告警时拒绝生成裁剪计划。Antigravity 仅跳过受影响的不稳定会话 |
 
 `source_paths` 缺失或为空时，archive 会发现 `<home>/.codex` 和每个已存在的
 `<workspace_root>/<project>/.codex`。每个 source 只收录非 symlink 的普通文件：
-`sessions/**/*.jsonl`、`archived_sessions/**/*.jsonl`、对应的 `.gz` 文件和
+`sessions/**/*.jsonl`、`archived_sessions/**/*.jsonl`、对应的 `.gz` 和 `.zst` 文件及
 `session_index.jsonl`。
 
 紧凑字符串形式使用默认 `kind = "codex_home"`：
@@ -51,17 +51,27 @@
 source_paths = ["~/.codex", "~/workspace/project/.codex"]
 ```
 
-table 形式可以显式指定 `kind` 和可选的人类可读 label：
+显式列表取代自动发现。table 条目必须提供 `path`，可以指定 `label`。
+`kind` 支持 `codex_home`（默认）、`project_root`、`antigravity_root`、`claude_code`
+和 `file_tree`。来源可以设置非负整数 `cold_age_days`。Antigravity 将它用于裁剪和
+`--due-only`，省略时沿用 `[archive].cold_age_days`。
 
 ```toml
 [archive]
 source_paths = [
   { path = "~/.codex", kind = "codex_home", label = "home" },
   { path = "~/workspace/project/.codex", kind = "project_root", label = "project" },
+  { path = "~/.gemini/antigravity", kind = "antigravity_root", cold_age_days = 30 },
+  { path = "~/.gemini/antigravity-cli", kind = "antigravity_root" },
+  { path = "~/.gemini/antigravity-ide", kind = "antigravity_root" },
+  { path = "~/.claude/projects", kind = "claude_code" },
 ]
 ```
 
-每个 table entry 都必须提供 `path`。空 entry 或无效 entry 不是兼容机制；缺失 `path` 会直接拒绝。
+每个 Antigravity 来源使用 `client = "antigravity"` 建立索引。位于 `<home>/.gemini`
+下的来源保留 `.gemini/<相对路径>`，其他来源使用 `antigravity/<label 或根目录名>`。
+Claude Code 使用 `client = "claude"`，位于 `<home>/.claude` 下时保留 `.claude/<相对路径>`，
+其他来源使用 `claude/<label 或根目录名>`。
 
 显式配置 `kind = "file_tree"` 时，会将来源下所有非 symlink 普通文件作为
 `client = "files"` 的不透明记录归档，用于将历史配套文件一次性整合到同一种经过验证的

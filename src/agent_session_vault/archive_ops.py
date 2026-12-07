@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import fcntl
 import json
 import os
@@ -437,6 +437,9 @@ def publish_snapshot(
             total_data_added += summary.data_added
             total_data_added_packed += summary.data_added_packed
 
+        if manifest.source.kind == "antigravity_root":
+            # A cold staged member can still share its inode with the live file.
+            _verify_staged_files(manifest, payload_root)
         bound_snapshot = replace(snapshot, restic_snapshot_id=restic_snapshot_id)
         bound_manifest = replace(manifest, restic_snapshot_id=restic_snapshot_id)
         published = backend.publish_snapshot(bound_snapshot, (bound_manifest,))
@@ -704,15 +707,17 @@ def _cleanup_cycle_staging(config: VaultConfig, staging_root: Path, cycle_id: st
 def _has_uncovered_archived_sessions(config: VaultConfig, machine_id: str) -> bool:
     scan = scan_codex_sources(config, machine_id=machine_id)
     backend: ResticArchiveBackend | None = None
+    now = datetime.now(UTC)
 
     for scanned in scan.sources:
+        antigravity = scanned.source.kind == "antigravity_root"
         root = Path(scanned.source.root_path)
-        archived_records = tuple(
-            item.record
+        archived_files = tuple(
+            item
             for item in scanned.files
-            if _is_archived_session_path(root, item.source_path)
+            if antigravity or (scanned.source.client != "claude" and _is_archived_session_path(root, item.source_path))
         )
-        if not archived_records:
+        if not archived_files:
             continue
 
         backend = backend or archive_backend(config)
@@ -728,11 +733,28 @@ def _has_uncovered_archived_sessions(config: VaultConfig, machine_id: str) -> bo
             return True
         verification = backend.verify_snapshot(snapshot_dir, deep=True)
         if verification.get("status") != "verified":
+            if antigravity:
+                return True
             raise ValueError(f"latest archive snapshot is not deeply verified: {snapshot.snapshot_id}")
 
-        covered = {record.path: record.sha256 for record in manifest.files}
-        if any(covered.get(record.path) != record.sha256 for record in archived_records):
-            return True
+        if antigravity:
+            cold_days = scanned.cold_age_days if scanned.cold_age_days is not None else config.archive.cold_age_days
+            cutoff = now - timedelta(days=cold_days)
+            covered_content = {record.path: (record.sha256, record.bytes) for record in manifest.files}
+            for item in archived_files:
+                record = item.record
+                if covered_content.get(record.path) == (record.sha256, record.bytes):
+                    continue
+                try:
+                    mtime = datetime.fromtimestamp(item.source_path.stat().st_mtime, UTC)
+                except FileNotFoundError:
+                    continue
+                if mtime <= cutoff and record.end_at and datetime.fromisoformat(record.end_at) <= cutoff:
+                    return True
+        else:
+            covered = {record.path: record.sha256 for record in manifest.files}
+            if any(covered.get(item.record.path) != item.record.sha256 for item in archived_files):
+                return True
 
     return False
 

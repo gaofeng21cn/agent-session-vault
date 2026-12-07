@@ -155,10 +155,10 @@ agent-session-vault storage restore-stable \
 ```
 
 重复传入 `--label` 可以只恢复指定项目。默认 stable profile 只保证 analytics continuity。
-`--include-live-sessions` 是显式迁移副本，不是日常 Tokscale 输入，也不替代 Codex archive
+`--include-live-sessions` 是显式迁移副本，不是日常 Tokscale 输入，也不替代 archive
 catalog；使用前必须停止客户端写入。
 
-## 完整 Codex 归档
+## 完整归档
 
 先初始化配置的 archive root，之后运行按周期判断的归档：
 
@@ -167,14 +167,15 @@ agent-session-vault archive init --json
 agent-session-vault ops archive-cycle --due-only --deep --json
 ```
 
-`--due-only` 先按路径和内容哈希检查 `archived_sessions` 文件是否已被该来源最新的
-deep-verified snapshot 覆盖；存在未覆盖或已变化的历史 session 时立即执行，不等待
-`cadence_days`。全部历史 session 已覆盖时，`cadence_days` 才作为保底周期。
+`--due-only` 在 Codex `archived_sessions` 文件新增或变化，或非空 Antigravity 来源尚无
+deep-verified snapshot 时提前运行。Antigravity 来源已有 snapshot 后，新增或变化的文件
+只有在 mtime 和会话结束时间都满足来源冷度阈值时才触发提前归档。覆盖以对应来源最新的
+deep-verified snapshot 为准。其他情况按 `cadence_days` 运行。
 
-归档周期会扫描配置的 Codex 来源、将固定后的文件备份至 `restic` 仓库（`<archive.root>/repo`）、
+归档周期会扫描配置的归档来源、将捕获的文件备份至 `restic` 仓库（`<archive.root>/repo`）、
 提交带校验的 snapshot manifest、生成 catalog segment、执行深度校验（`restic ls` +
-`restic check --read-data`）并写入回执。它绝不裁剪本机来源。`not_due` 表示保底周期尚未到达且历史
-session 已全部覆盖，是成功的空操作；`partial` 需要检查，并返回非零退出码。
+`restic check --read-data`）并写入回执。它绝不裁剪本机来源。`not_due` 表示未满足提前触发条件
+且保底周期尚未到达，是成功的空操作。`partial` 需要检查，并返回非零退出码。
 
 `restic` 原生提供内容分块去重（CDC）、zstd 压缩、认证加密与并发锁。会话从 `sessions` 移到
 `archived_sessions`，或重复运行固定来源时，不新增数据块；回执同时报告逻辑文件复用统计
@@ -227,6 +228,10 @@ Tokscale dry-run 必须保持一致。
 `sessions` 移到 `archived_sessions` 后，已有副本仍可继续使用。若移动发生在打开文件之前，
 只查找归档目录中同名的精确文件，并记录 `relocated-during-capture` 警告。
 
+Antigravity 捕获时复制 SQLite 文件及其 sidecar，以及最近 300 秒内修改的文件。较旧的非 SQLite
+文件优先使用同卷硬链接，链接失败时回退到复制。硬链接成员与本机来源共用 inode，直至 staging
+被清理。发布会在提交 manifest 前核对 Antigravity 暂存成员的 checksum。
+
 snapshot 构建、发布、深检、state 或 receipt 写入失败均返回结构化终态 JSON（含 `status: "failed"`、
 失败阶段 `reason`、`error` 和精确 `staging_root`）及非零退出码。已有 cycle staging 不会被覆盖。
 `receipt_path` 指向成功写入的 cycle 回执；进程退出仍以 detached runner 的真实退出码为准。
@@ -249,8 +254,11 @@ agent-session-vault archive catalog-rebuild --json
 可按时间、机器、会话或来源查询 catalog，例如：
 
 ```bash
-agent-session-vault archive list --session-id <session-id> --json
+agent-session-vault archive list --client antigravity --session-id <session-id> --json
 ```
+
+`archive list` 和 `archive plan-restore` 均默认使用 `--client codex`。可指定
+`antigravity`、`claude` 或 `files` 筛选客户端，或使用 `--client all` 跨客户端查询或生成计划。
 
 一次性导入历史数据时，使用独立配置显式指定来源，再执行同一套 snapshot、publish、
 深度验证和 staging 恢复命令。`file_tree` 来源将配套文件作为 `client = "files"`
@@ -265,14 +273,14 @@ agent-session-vault archive list --session-id <session-id> --json
 ```bash
 agent-session-vault archive plan-restore \
   --destination /path/to/restore-staging \
+  --client antigravity \
   --session-id <session-id> \
   --plan-path /path/to/restore-plan.json \
   --json
 agent-session-vault archive restore --plan /path/to/restore-plan.json --json
 ```
 
-当前唯一恢复模式是 staging。命令校验 archive member 和恢复文件 checksum，不会合并到实时
-Codex home。
+恢复命令校验 archive member 和文件 checksum，并写入独立的 staging 目录。
 
 ## 本机裁剪
 
@@ -287,11 +295,20 @@ agent-session-vault archive prune-apply \
   --json
 ```
 
-计划只接纳同时被当前 deep-verified archive snapshot 和 verified stable imports mirror 覆盖的冷
-`archived_sessions` 文件。普通 JSONL 仍要求当前 projection 文件；opaque `.jsonl.zst` 有意不要求，
-因为 Tokscale 不读取它们。共享 hard link 和外部 hard link 会被拒绝，并记录 Tokscale 官方
-preview。执行时再次校验 plan digest、来源 metadata、checksum、archive snapshot、stable coverage，
-以及删除前后的 Tokscale parity。任一前提变化都必须重新生成计划，不得手工删除来源。
+裁剪要求当前 deep-verified archive snapshot 覆盖、verified stable imports mirror 和 Tokscale 官方
+dry-run。最新已提交的 snapshot 深检失败时会阻止裁剪。Codex 候选是冷 `archived_sessions` 文件。
+普通 JSONL 还须有当前 projection 文件。
+opaque `.jsonl.zst` 无需 projection。与实时会话或外部路径共享硬链接的 Codex 候选会被排除。
+
+Antigravity 候选按来源整会话纳入计划。归档必须与每个成员的字节数及 SHA-256 一致。全部成员的
+mtime、会话结束时间及 `brain/<session-id>` 目录 mtime 均须满足冷度阈值。会话出现 unstable
+告警、symlink 或任一文件的硬链接数大于 1 时，整组跳过。stable imports mirror 和 Tokscale
+dry-run 提供 Antigravity 的统计证据。Claude Code 和 file tree 支持归档和恢复。
+
+执行删除前再次核对 digest、来源 metadata 和 checksum、归档 snapshot、stable coverage、Tokscale
+dry-run 和 Antigravity 会话成员。随后删除已裁剪的 Antigravity `brain/<session-id>` 树内空子目录，
+包括清空的会话目录，保留 `brain/` 和 `conversations/`。最后核对 Tokscale parity 并写入回执。
+任一前提变化时，通过 CLI 重新生成计划。
 
 ## 双周维护与冷数据下沉
 

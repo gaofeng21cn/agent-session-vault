@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import errno
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from agent_session_vault.archive_prune import apply_prune_plan, build_prune_plan
 from agent_session_vault.archive_restore import build_restore_plan, restore_plan
 from agent_session_vault.archive_sources import scan_codex_sources
 from agent_session_vault.archive_catalog import query_catalog
+from agent_session_vault.cli import main
 from agent_session_vault.config import load_config
 from agent_session_vault.stable import mirror_stable_layer
 
@@ -121,6 +123,281 @@ def _preview(_config) -> dict[str, object]:
 
 def _current_machine_id(config) -> str:
     return scan_codex_sources(config).machine_id
+
+
+def _archive_source_paths(config_path: Path, *entries: str) -> None:
+    sources = ", ".join(entries)
+    lines = [
+        f"source_paths = [{sources}]" if line.startswith("source_paths =") else line
+        for line in config_path.read_text().splitlines()
+    ]
+    config_path.write_text("\n".join(lines) + "\n")
+
+
+def _antigravity_session(
+    root: Path, session_id: str, timestamp: datetime, *, suffix: str = ".pb"
+) -> tuple[Path, Path, Path]:
+    conversation = root / "conversations" / f"{session_id}{suffix}"
+    transcript = root / "brain" / session_id / ".system_generated/logs/transcript.jsonl"
+    artifact = root / "brain" / session_id / "nested/artifact.md"
+    for path in (conversation, transcript, artifact):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    conversation.write_bytes(b"\x00\xffbinary conversation\n")
+    transcript.write_text(json.dumps({"created_at": timestamp.isoformat()}) + "\n")
+    artifact.write_text("artifact")
+    for path in (conversation, transcript, artifact, root / "brain" / session_id):
+        os.utime(path, (timestamp.timestamp(), timestamp.timestamp()))
+    return conversation, transcript, artifact
+
+
+@pytest.mark.parametrize(
+    "backend",
+    ["fake", pytest.param("restic", marks=[
+        pytest.mark.restic_integration,
+        pytest.mark.skipif(shutil.which("restic") is None, reason="restic executable is unavailable"),
+    ])],
+)
+def test_multiclient_archive_catalog_and_staging_restore(tmp_path: Path, capsys, backend: str) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    home = codex.parent
+    old = datetime(2026, 8, 1, tzinfo=UTC)
+    end = old + timedelta(days=1)
+    entries = [json.dumps(str(codex))]
+    expected = {}
+    for family in ("antigravity", "antigravity-cli", "antigravity-ide"):
+        root = home / ".gemini" / family
+        entries.append(f'{{path = "{root}", kind = "antigravity_root"}}')
+        conversation, transcript, artifact = _antigravity_session(root, family, old)
+        for suffix in (".db", ".db-wal", ".db-shm"):
+            sidecar = conversation.with_suffix(suffix)
+            sidecar.write_bytes(suffix.encode())
+            expected[sidecar.relative_to(home)] = sidecar.read_bytes()
+        if family == "antigravity-cli":
+            transcript = transcript.rename(transcript.with_name("transcript_full.jsonl"))
+        transcript.write_text(transcript.read_text() + "x" * (70 * 1024) + "\n"
+                              + json.dumps({"created_at": end.isoformat()}) + "\nbroken last line\n")
+        tempmedia = root / "brain/tempmediaStorage"
+        tempmedia.mkdir()
+        (tempmedia / "ignored.png").write_bytes(b"excluded")
+        (artifact.parent / "linked.md").symlink_to(artifact)
+        (root / "conversations/linked.pb").symlink_to(conversation)
+        (root / "conversations/ignored.txt").write_text("excluded")
+        for path in (conversation, transcript, artifact):
+            expected[path.relative_to(home)] = path.read_bytes()
+    claude = home / ".claude/projects"
+    claude.mkdir(parents=True)
+    (claude / "claude-one.jsonl").write_text(json.dumps({"timestamp": old.isoformat()}) + "\n"
+                                           + json.dumps({"timestamp": end.isoformat()}) + "\n")
+    (claude / "opaque.jsonl").write_text("malformed JSON\n")
+    os.utime(claude / "opaque.jsonl", (old.timestamp(), old.timestamp()))
+    (claude / "symlink.jsonl").symlink_to(claude / "claude-one.jsonl")
+    entries.append(f'{{path = "{claude}", kind = "claude_code"}}')
+    for name in ("claude-one.jsonl", "opaque.jsonl"):
+        expected[(claude / name).relative_to(home)] = (claude / name).read_bytes()
+    codex_file = codex / "archived_sessions/codex-one.jsonl"
+    _write_session(codex_file, "codex-one", "retained")
+    expected[codex_file.relative_to(home)] = codex_file.read_bytes()
+    _archive_source_paths(config_path, *entries)
+    config = load_config(config_path)
+    init_backend(config)
+
+    cycle = archive_cycle(config, due_only=False, deep=True)
+    assert cycle.status == "verified", cycle
+    assert len(cycle.verifications) == 5 and all(row["deep"] for row in cycle.verifications)
+    assert cycle.staging_cleanup == "removed"
+    antigravity = query_catalog(config, client="antigravity")
+    assert len(antigravity) == 18
+    assert {row.session_id for row in antigravity} == {"antigravity", "antigravity-cli", "antigravity-ide"}
+    assert {(row.start_at, row.end_at, row.parse_status) for row in antigravity} == {
+        (old.isoformat(), end.isoformat(), "antigravity")
+    }
+    assert len(query_catalog(config)) == 1
+    assert {Path(row.path) for row in query_catalog(config, client="all")} == set(expected)
+    claude_records = {row.session_id: row for row in query_catalog(config, client="claude")}
+    assert claude_records["claude-one"].end_at == end.isoformat()
+    assert claude_records["opaque"].start_at == old.isoformat()
+    assert claude_records["opaque"].parse_status == "opaque"
+    destination, plan_path = tmp_path / "restored", tmp_path / "restore-plan.json"
+    args = ["--config", str(config_path), "archive"]
+    assert main([*args, "plan-restore", "--destination", str(destination), "--client", "all",
+                 "--plan-path", str(plan_path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["mode"] == "staging"
+    assert main([*args, "restore", "--plan", str(plan_path), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["restored_files"] == len(expected)
+    assert {path.relative_to(destination): path.read_bytes() for path in destination.rglob("*")
+            if path.is_file()} == expected
+
+
+def test_antigravity_capture_links_only_static_non_sqlite_members(tmp_path: Path, monkeypatch) -> None:
+    config_path, _, _ = _config(tmp_path)
+    root = tmp_path / "custom-source"
+    _archive_source_paths(config_path, f'{{path = "{root}", kind = "antigravity_root", label = "custom"}}')
+    config = load_config(config_path)
+    old = datetime(2026, 8, 1, tzinfo=UTC)
+    conversation, transcript, artifact = _antigravity_session(root, "one", old)
+    sqlite, _, _ = _antigravity_session(root, "two", old, suffix=".db-wal")
+    os.utime(artifact, None)
+    original_link = os.link
+
+    def link(source, destination, **kwargs):
+        if source == transcript:
+            raise OSError(errno.EXDEV, "cross-device link")
+        return original_link(source, destination, **kwargs)
+
+    init_backend(config)
+    monkeypatch.setattr(os, "link", link)
+    built = build_snapshot(config)
+    manifest = built.manifests[0]
+    assert manifest.source.relative_root == "antigravity/custom"
+    payload = built.staging_root / manifest.source.source_id / "payload"
+    for path in (conversation, transcript, artifact, sqlite):
+        staged = payload / path.relative_to(root)
+        assert staged.read_bytes() == path.read_bytes()
+        assert staged.samefile(path) == (path == conversation)
+    conversation.write_bytes(b"changed while staged")
+    with pytest.raises(ValueError, match="staged file checksum mismatch"):
+        publish_snapshot(config, built.staging_root)
+    assert not query_catalog(config, client="antigravity")
+
+
+def test_antigravity_prune_admits_only_complete_cold_sessions(tmp_path: Path, monkeypatch) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    root = codex.parent / ".gemini/antigravity"
+    claude = codex.parent / ".claude/projects"
+    files = tmp_path / "support"
+    _archive_source_paths(
+        config_path,
+        f'{{path = "{root}", kind = "antigravity_root", cold_age_days = 10}}',
+        f'{{path = "{claude}", kind = "claude_code"}}',
+        f'{{path = "{files}", kind = "file_tree"}}',
+    )
+    config = load_config(config_path)
+    now = datetime(2026, 9, 20, tzinfo=UTC)
+    cold = now - timedelta(days=20)
+    hot = now - timedelta(days=2)
+    sessions = {
+        session_id: _antigravity_session(root, session_id, cold, suffix=".db")
+        for session_id in ("eligible", "file-hot", "event-hot", "brain-hot", "hardlink", "symlink", "uncovered", "unstable")
+    }
+    wal = root / "conversations/eligible.db-wal"
+    wal.write_bytes(b"wal")
+    os.utime(wal, (cold.timestamp(), cold.timestamp()))
+    os.utime(sessions["file-hot"][2], (hot.timestamp(), hot.timestamp()))
+    hot_transcript = sessions["event-hot"][1]
+    hot_transcript.write_text(json.dumps({"created_at": hot.isoformat()}) + "\n")
+    os.utime(hot_transcript, (cold.timestamp(), cold.timestamp()))
+    os.utime(root / "brain/brain-hot", (hot.timestamp(), hot.timestamp()))
+    os.link(sessions["hardlink"][2], tmp_path / "external-link")
+    (root / "brain/symlink/nested/linked").symlink_to(sessions["eligible"][2])
+    standalone = root / "brain/standalone.md"
+    standalone.write_text("keep without a session id")
+    tempmedia = root / "brain/tempmediaStorage"
+    tempmedia.mkdir()
+    (tempmedia / "keep.png").write_bytes(b"not archived")
+    claude.mkdir(parents=True)
+    (claude / "claude-session.jsonl").write_text("{}\n")
+    files.mkdir()
+    (files / "record.bin").write_bytes(b"support")
+    init_backend(config)
+    assert archive_cycle(config, due_only=False, deep=True).status == "verified"
+    assert any(row.path.endswith("/brain/standalone.md") and row.parse_status == "opaque"
+               for row in query_catalog(config, client="antigravity"))
+    uncovered = sessions["uncovered"][2]
+    uncovered.write_text("changed after publishing")
+    os.utime(uncovered, (cold.timestamp(), cold.timestamp()))
+    config.paths.import_root.mkdir()
+    assert mirror_stable_layer(config).status == "verified"
+
+    unstable = sessions["unstable"][2]
+    original_hash = archive_sources._sha256_file
+
+    def hash_while_writer_active(path):
+        digest = original_hash(path)
+        if path == unstable:
+            modified = path.stat().st_mtime + 1
+            os.utime(path, (modified, modified))
+        return digest
+
+    monkeypatch.setattr(archive_sources, "_sha256_file", hash_while_writer_active)
+    preview_calls = []
+
+    def preview(config):
+        preview_calls.append(wal.exists())
+        return _preview(config)
+
+    with monkeypatch.context() as patch:
+        def fail_deep_check(backend, snapshot_dir, *, deep):
+            assert deep
+            return {"status": "failed"}
+
+        patch.setattr(archive_ops.ResticArchiveBackend, "verify_snapshot", fail_deep_check)
+        with pytest.raises(ValueError, match="latest archive snapshot is not deeply verified"):
+            build_prune_plan(config, now=now, preview_runner=preview)
+
+    plan = build_prune_plan(config, now=now, preview_runner=preview)
+    assert {entry.session_id for entry in plan.entries} == {"eligible"}
+    assert all(entry.client == "antigravity" and entry.projection_path == "" for entry in plan.entries)
+    assert {Path(entry.source_path) for entry in plan.entries} == {*sessions["eligible"], wal}
+    assert plan.skipped["client_archive_only"] == 2
+    assert plan.skipped["unstable"] == 3
+    assert plan.skipped["snapshot_coverage_missing"] == 3
+    plan_path = write_prune_plan(plan, tmp_path / "prune-plan.json")
+    loaded = load_prune_plan(plan_path)
+    assert loaded == plan
+
+    new_member = root / "brain/eligible/nested/new.md"
+    new_member.write_text("added after planning")
+    with pytest.raises(ValueError, match="session membership changed"):
+        apply_prune_plan(config, loaded, preview_runner=preview)
+    assert all(Path(entry.source_path).exists() for entry in plan.entries)
+    new_member.unlink()
+
+    result = apply_prune_plan(config, loaded, preview_runner=preview)
+    assert result["status"] == "verified"
+    assert result["deleted_file_count"] == 4 and result["tokscale_preview"] == _preview(config)
+    assert preview_calls == [True, True, True, False]
+    assert json.loads(Path(result["receipt_path"]).read_text())["status"] == "verified"
+    assert not (root / "brain/eligible").exists()
+    assert (root / "brain").is_dir() and (root / "conversations").is_dir()
+    assert standalone.is_file() and (tempmedia / "keep.png").is_file()
+    assert not wal.exists() and not any(path.exists() for path in sessions.pop("eligible"))
+    assert all(path.exists() for group in sessions.values() for path in group)
+
+
+def test_antigravity_due_only_archives_uncovered_cold_files_before_cadence(tmp_path: Path, monkeypatch) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    root = codex.parent / ".gemini/antigravity-cli"
+    root.mkdir(parents=True)
+    _archive_source_paths(config_path, f'{{path = "{root}", kind = "antigravity_root", cold_age_days = 3}}')
+    config = load_config(config_path)
+    init_backend(config)
+    machine_id = _current_machine_id(config)
+    assert not archive_ops._has_uncovered_archived_sessions(config, machine_id)
+    now = datetime.now(UTC)
+    _antigravity_session(root, "first", now)
+    assert archive_ops._has_uncovered_archived_sessions(config, machine_id)
+    assert archive_cycle(config, due_only=False, deep=True).status == "verified"
+
+    _antigravity_session(root, "still-active", now)
+    assert archive_cycle(config, due_only=True, deep=True).status == "not_due"
+    cold = now - timedelta(days=5)
+    cold_members = _antigravity_session(root, "new-cold", cold)
+    assert archive_ops._has_uncovered_archived_sessions(config, machine_id)
+    due = archive_cycle(config, due_only=True, deep=True)
+    assert due.status == "verified", due
+    assert len(query_catalog(config, client="antigravity", session_id="new-cold")) == len(cold_members)
+    assert archive_cycle(config, due_only=True, deep=True).status == "not_due"
+
+    original_verify = archive_ops.ResticArchiveBackend.verify_snapshot
+
+    def fail_latest_check(backend, snapshot_dir, **kwargs):
+        if snapshot_dir.name == due.snapshot_ids[0]:
+            assert kwargs["deep"]
+            return {"status": "failed"}
+        return original_verify(backend, snapshot_dir, **kwargs)
+
+    monkeypatch.setattr(archive_ops.ResticArchiveBackend, "verify_snapshot", fail_latest_check)
+    assert archive_cycle(config, due_only=True, deep=True).status == "verified"
 
 
 def test_explicit_file_tree_round_trip_is_separate_from_codex(tmp_path: Path, monkeypatch) -> None:

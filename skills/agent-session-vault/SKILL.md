@@ -1,6 +1,6 @@
 ---
 name: agent-session-vault
-description: 仅在用户明确要求 OPL Agent Session Vault 的多机同步、Tokscale 统计、Codex 会话归档或 staging 恢复、本机冷数据裁剪时使用。不要因一般对话历史、侧边栏任务恢复、普通磁盘清理或客户端设置触发；不用于修改上游客户端。
+description: 仅在用户明确要求 OPL Agent Session Vault 的多机同步、Tokscale 统计、多客户端会话归档或 staging 恢复、本机冷数据裁剪时使用。一般对话历史、侧边栏任务恢复、普通磁盘清理和客户端设置走各自入口。
 ---
 
 # Agent Session Vault
@@ -36,7 +36,7 @@ OPL Fleet 是节点、网络、准入、任务投放和产物传输的唯一来�
 | 导入明确的临时 Codex home | `sync local-codex --source <root> --json` | 只写受管 local extras |
 | 预览 Tokscale 提交 | `tokscale exec -- submit -c codex,gemini,openclaw,antigravity,zcode --dry-run` | 运行官方 preview，不提交 |
 | 正式每日统计提交 | `ops daily-tokscale --mirror-stable --json` | 只有用户明确要求提交时执行 |
-| 创建或验证完整 Codex 快照 | `ops archive-cycle --due-only --deep --json` | 写 archive；不删除本机会话 |
+| 创建或验证完整归档快照 | `ops archive-cycle --due-only --deep --json` | 写 archive |
 | 查看 `restic` 仓库去重与存储统计 | `archive content-status --json` | 只读已提交快照元数据与 `restic stats`，不修改仓库 |
 | 只读检测旧版 `archive-v1` 存量仓库 | `archive legacy-status --json` | 纯只读；不写入、不加锁，供迁移前盘点 |
 | 显式整理或按策略裁剪 `restic` 归档仓库 | `archive compact [--dry-run] [--keep-last N] --json` | 仅在用户授权后执行；调用 `restic prune` / `forget --prune` + `check --read-data` |
@@ -44,7 +44,7 @@ OPL Fleet 是节点、网络、准入、任务投放和产物传输的唯一来�
 | 冷数据完整批次下沉 | `ops cold-inventory` → AI 用途审阅 → `ops cold-plan` → `ops cold-pack` → `ops cold-cleanup`，均带本轮 `--run-dir`、`--json` | 仅限明确空间优化授权；先核验 TAR 与恢复样本，再清空本轮专属 Trash |
 | 恢复 analytics stable 层 | `storage restore-stable --dest-root <staging> --json` | 只写独立目标 |
 | 审阅既有计划、覆盖和收据 | `archive review --plan <plan> --expected-revision <plan_digest> --json`；共享视图 `vault.archive.review` | 只读；刷新不重试，partial/unknown 先对账 |
-| 查找和恢复旧会话 | `archive plan-restore ... --plan-path <plan> --json`，再 `archive restore --plan <plan> --json` | 只恢复到 staging |
+| 查找和恢复旧会话 | `archive list --client all --json`，按需指定客户端生成 `archive plan-restore ... --plan-path <plan> --json`，再 `archive restore --plan <plan> --json` | 只恢复到 staging |
 | 回收本机冷归档空间 | `archive prune-plan ... --json`，再 `archive prune-apply ... --json` | 仅限用户直接要求清理或已明确授权的自动化 |
 
 所有自动化或需要机器读取回执的调用都传 `--json`。报告实际 status、关键数值、snapshot/plan id
@@ -66,8 +66,10 @@ Tokscale 只读取 Vault 准备的一份受管 projection 和 managed extras，�
 默认 stable profile 是统计恢复层，不是日常读取面。只有用户明确要求完整换机会话副本，并且
 客户端写入已停止时，才使用 `storage mirror-stable --include-live-sessions`。
 
-完整 Codex archive 是独立的 snapshot/catalog 域，不是 live root，也不能符号链接到
-`~/.codex`。`archive-cycle` 只 snapshot、publish、deep verify，不做本机裁剪。
+完整 archive 使用独立的 snapshot 和 catalog。Codex、Antigravity、Claude Code 与 file tree
+共享同一归档流程，来源配置见 [CONFIGURATION](../../docs/zh/CONFIGURATION.md#archive)。
+`archive list` 和 `archive plan-restore` 默认查询 Codex，可用 `--client all` 跨客户端查询。
+`archive-cycle` 负责 snapshot、publish 和 deep verify。
 
 完整归档与 stable 恢复层均由 `restic` 承接底层 CDC 分块去重、zstd 压缩、加密和仓库锁。
 重复运行固定来源或路径迁移不新增数据块；回执 `dedup` 同时报告逻辑文件复用与 `restic` 实际块增长。
@@ -75,14 +77,15 @@ Tokscale 只读取 Vault 准备的一份受管 projection 和 managed extras，�
 绝不原地改写；另建 `restic-v2` 根目录并完成深检后再决定旧目录去留。maintenance fence 存在时只读
 核对原 runner、日志与真实 `exit_code`，不移除 fence 绕过保护。
 
-恢复只允许 staging。不得手工把恢复文件复制进 `~/.codex`，不得合并
+恢复只允许 staging。不得手工把恢复文件复制进客户端实时目录，不得合并
 `session_index.jsonl`。
 
 ## 裁剪授权
 
 只有用户明确目标是释放本机磁盘，或存在已授权的周期任务时，才能进入裁剪。必须先生成并审阅
-带 digest 的 plan。计划与执行必须证明：archive deep verification、stable imports coverage、
-projection coverage、无 live/external hard link，以及删除前后官方 Tokscale preview 一致。
+带 digest 的 plan。计划与执行必须核对 deep-verified archive、stable imports coverage 和硬链接，
+并验证删除前后官方 Tokscale preview 一致。Codex 按既有规则核对 projection。Antigravity 按整组
+会话检查冷度和成员，Claude Code 与 file tree 仅做归档和 staging 恢复。
 
 任一校验失败或状态改变时都停止并报告；不得改用 `rm`、移动 source 或绕过 plan。
 新计划为空只跳过会话 prune-apply；已授权的冷数据阶段仍可继续。

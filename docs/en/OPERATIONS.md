@@ -186,10 +186,10 @@ agent-session-vault storage restore-stable \
 
 Use repeated `--label` options to restore selected items. The default stable
 profile is analytics continuity. `--include-live-sessions` is an explicit
-migration copy, not a routine Tokscale input and not a substitute for the Codex
+migration copy, not a routine Tokscale input and not a substitute for the
 archive catalog. Stop client writers before using that option.
 
-## Full-Fidelity Codex Archive
+## Full-Fidelity Archive
 
 Initialize the configured archive root once, then run the cadence-aware cycle:
 
@@ -198,18 +198,19 @@ agent-session-vault archive init --json
 agent-session-vault ops archive-cycle --due-only --deep --json
 ```
 
-`--due-only` first compares `archived_sessions` paths and content hashes with
-the latest deep-verified snapshot for each source. An uncovered or changed
-historical session triggers a cycle immediately without waiting for
-`cadence_days`. The cadence is only the fallback interval when all historical
-sessions are covered.
+`--due-only` starts a cycle early when a Codex `archived_sessions` file
+is new or changed, or when a nonempty Antigravity source has no deep-verified
+snapshot. Once the Antigravity source has a snapshot, a new or changed file
+triggers a cycle when both its mtime and session end meet the source's cold
+threshold. Coverage is measured against the source's latest deep-verified
+snapshot. Other runs follow `cadence_days`.
 
-The cycle scans configured Codex sources, backs up captured files into the
+The cycle scans configured archive sources, backs up captured files into the
 `restic` repository (`<archive.root>/repo`), commits authenticated snapshot
 manifests, writes catalog segments, performs deep verification (`restic ls` +
 `restic check --read-data`), and writes receipts. It never prunes local
-sources. `not_due` means the fallback cadence has not elapsed and all
-historical sessions are covered; it is a successful no-op. `partial` requires
+sources. `not_due` means no early trigger applied and the fallback cadence
+has not elapsed. It is a successful no-op. `partial` requires
 inspection and returns a non-zero exit.
 
 `restic` provides content-defined chunk deduplication, zstd compression,
@@ -275,6 +276,12 @@ is recorded as an `unstable` warning. Codex can move a captured session from
 before capture is resolved only to the exact archived filename and recorded as
 a `relocated-during-capture` warning.
 
+Antigravity capture copies SQLite files and their sidecars, as well as files
+modified in the last 300 seconds. Older non-SQLite files use same-volume
+hard links when available and fall back to copies on link failure. A linked
+member shares its inode with the live file until staging is removed. Publication
+checks the Antigravity staged checksums before committing the manifest.
+
 Snapshot construction or publish failures return terminal JSON with
 `status: "failed"`, failing phase `reason`, `error`, and the exact
 `staging_root`, with a non-zero exit. Existing cycle staging is never
@@ -302,8 +309,12 @@ agent-session-vault archive catalog-rebuild --json
 Query by time, machine, session, or source as needed:
 
 ```bash
-agent-session-vault archive list --session-id <session-id> --json
+agent-session-vault archive list --client antigravity --session-id <session-id> --json
 ```
+
+Both `archive list` and `archive plan-restore` default to `--client codex`.
+Choose `antigravity`, `claude`, or `files` to filter by client, or use
+`--client all` to query or plan across clients.
 
 For a one-time historical import, use a separate configuration with explicit
 source roots, then the same snapshot, publish, deep-verify, and staging-restore
@@ -321,14 +332,15 @@ to a staging directory:
 ```bash
 agent-session-vault archive plan-restore \
   --destination /path/to/restore-staging \
+  --client antigravity \
   --session-id <session-id> \
   --plan-path /path/to/restore-plan.json \
   --json
 agent-session-vault archive restore --plan /path/to/restore-plan.json --json
 ```
 
-The only restore mode is staging. The command verifies archive membership and
-restored checksums; it does not merge files into a live Codex home.
+Restore verifies archive membership and file checksums and writes to a separate
+staging directory.
 
 ## Local Pruning
 
@@ -344,14 +356,29 @@ agent-session-vault archive prune-apply \
   --json
 ```
 
-Planning admits only cold `archived_sessions` files covered by a current,
-deeply verified archive snapshot and a verified stable imports mirror. Normal
-JSONL sessions still require their current projection file; opaque `.jsonl.zst`
-members intentionally do not, because Tokscale does not read them. The plan
-rejects shared or external hard links and records an official Tokscale preview.
-Apply rechecks the plan digest, source metadata, checksums, archive snapshots,
-stable coverage, and Tokscale parity before and after deletion. If any
-prerequisite changes, generate a new plan; do not delete the source manually.
+Pruning requires coverage by a current, deeply verified archive snapshot,
+a verified stable imports mirror, and an official Tokscale dry-run. A failed
+deep check on the latest committed snapshot blocks pruning. Codex
+candidates are cold `archived_sessions` files. Ordinary JSONL also requires
+its current projection file. Opaque `.jsonl.zst` members are eligible without
+one. Codex candidates with hard links shared with live sessions or external
+paths are excluded.
+
+Antigravity candidates enter the plan as complete sessions within each source.
+The archive must match every member's bytes and SHA-256. Every member's mtime,
+the session end and the `brain/<session-id>` directory mtime must meet the
+cold threshold. An unstable warning for that session, a symlink, or a file
+with more than one hard link excludes the whole session. The stable imports
+mirror and Tokscale dry-run provide analytics evidence for Antigravity.
+Claude Code and file trees are archive and restore sources.
+
+Apply rechecks the digest, source metadata and checksums, archive snapshots,
+stable coverage, Tokscale dry-run and Antigravity group membership before
+deleting. It removes empty directories below the pruned Antigravity
+`brain/<session-id>` trees, including each empty session directory, and
+preserves `brain/` and `conversations/`. It then checks Tokscale parity and
+writes a receipt. If any prerequisite changes, generate a new plan through
+the CLI.
 
 ## Biweekly Maintenance And Cold Archives
 

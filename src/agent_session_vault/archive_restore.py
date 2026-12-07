@@ -34,6 +34,7 @@ def build_restore_plan(
     source_id: str | None = None,
     collision_policy: str = "error",
 ) -> RestorePlan:
+    """Plan a staging restore for one client or all catalog clients."""
     if collision_policy not in {"error", "overwrite"}:
         raise ValueError(f"unsupported collision policy: {collision_policy}")
     entries = tuple(
@@ -105,6 +106,7 @@ def restore_plan(config: VaultConfig, plan: RestorePlan) -> dict[str, object]:
     snapshots = {path.name: backend.load_verified_metadata(path) for path in backend.iter_snapshot_dirs()}
 
     grouped: dict[str, list[tuple[CatalogEntry, ArchiveFileRecord, str, Path]]] = defaultdict(list)
+    targets: set[Path] = set()
     for entry in plan.entries:
         published = snapshots.get(entry.snapshot_id)
         if published is None:
@@ -117,7 +119,7 @@ def restore_plan(config: VaultConfig, plan: RestorePlan) -> dict[str, object]:
                 (manifest, record)
                 for manifest in published.manifests
                 for record in manifest.files
-                if record.path == entry.path
+                if manifest.source.source_id == entry.source_id and record.path == entry.path
             ),
             None,
         )
@@ -127,8 +129,9 @@ def restore_plan(config: VaultConfig, plan: RestorePlan) -> dict[str, object]:
         member = validate_relative_path(record.member or _member_from_record(manifest.source, record))
         relative = Path(validate_relative_path(entry.path))
         target = destination / relative
-        if target.exists() and plan.collision_policy == "error":
+        if plan.collision_policy == "error" and (target in targets or target.exists()):
             raise FileExistsError(target)
+        targets.add(target)
         grouped[restic_id].append((entry, record, member, target))
 
     restored: list[dict[str, object]] = []

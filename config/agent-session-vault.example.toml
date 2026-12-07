@@ -6,7 +6,7 @@ projection_home = "~/.config/tokscale/projection-home"
 local_workspace_extras = "~/.config/tokscale/local-workspace-extras"
 stable_root = "~/agent-session-vault/stable"
 
-# Full-fidelity Codex archives are separate from the Tokscale projection.
+# Full-fidelity multi-client archives are separate from the Tokscale projection.
 # The root may be a local directory or a mounted NAS directory. Initialize it
 # with agent-session-vault archive init before the first snapshot.
 [archive]
@@ -19,5 +19,12 @@ password_file = "~/.config/agent-session-vault/restic-password"
 require_quiescent_for_prune = true
 
 # Leave empty to use ~/.codex plus discovered workspace .codex roots.
-# Add entries only when the archive source set must be explicit.
-# source_paths = ["~/.codex", "~/workspace/project/.codex"]
+# An explicit list replaces discovery. Include the Codex sources you want to keep.
+# source_paths = [
+#   "~/.codex",
+#   { path = "~/workspace/project/.codex", kind = "project_root" },
+#   { path = "~/.gemini/antigravity", kind = "antigravity_root", cold_age_days = 30 },
+#   { path = "~/.gemini/antigravity-cli", kind = "antigravity_root" },
+#   { path = "~/.gemini/antigravity-ide", kind = "antigravity_root" },
+#   { path = "~/.claude/projects", kind = "claude_code" },
+# ]

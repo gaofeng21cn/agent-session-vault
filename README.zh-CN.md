@@ -14,7 +14,7 @@
 
 OPL Session Vault v0.1.8 从已批准的 OPL Fleet 节点生成轻量用量投影，由控制节点向 Tokscale 提交一次聚合结果。Tokscale 读取受管视图。
 
-完整归档逐字节保留原始载荷。Codex 支持按会话归档，并对符合条件的本机文件提供经审阅的裁剪计划。对于 Gemini CLI、Antigravity IDE、OpenClaw、ZCode 等客户端不断增长的目录，可显式配置为 `file_tree` 来源，按原样归档文件。[归档来源配置](docs/zh/CONFIGURATION.md)
+完整归档逐字节保留原始载荷。Codex 和 Antigravity 全家族支持按会话归档、staging 恢复，以及对符合条件的本机数据进行经审阅的裁剪。Claude Code 支持归档和 staging 恢复。其他目录可显式配置为 `file_tree` 来源，按原样归档。[归档来源配置](docs/zh/CONFIGURATION.md)
 
 同一文件系统支持硬链接时，快照暂存走零拷贝路径，无法链接时回退到复制。Codex 投影以流式方式读取 `.jsonl.gz` 和 `.jsonl.zst` 压缩会话。
 

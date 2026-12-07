@@ -7,7 +7,7 @@
 | 组件 | 负责 | 不负责 |
 | --- | --- | --- |
 | OPL Fleet | 已批准节点清单、控制节点身份、路由、准入、任务投放和产物回传 | 投影语义、Tokscale 提交、归档内容 |
-| Agent Session Vault | 投影格式和状态、导入的统计历史、受管 Tokscale 环境、stable 恢复副本、Codex 归档生命周期 | Fleet inventory、实时客户端状态、provider 账单真相 |
+| Agent Session Vault | 投影格式和状态、导入的统计历史、受管 Tokscale 环境、stable 恢复副本、多客户端归档生命周期 | Fleet inventory、实时客户端状态、provider 账单真相 |
 | Tokscale | 用量计算、官方 preview 和外部提交 | 跨机发现、来源收集、归档生命周期 |
 | Codex、Gemini CLI、OpenClaw、Antigravity IDE、ZCode | 各自权威的实时会话目录和 API | 统计投影和 Vault 归档状态 |
 
@@ -91,7 +91,7 @@ Fleet 投影任务 -------> 导入投影 + 受管本机 extras
 | 受管本机 extras | 显式、只增不减的 Codex 导入 | 是 | 仅限 Vault 管理的 namespace |
 | Stable analytics | analytics 与控制文件的 packed、verified 恢复副本 | 否 | 只恢复到独立目标 |
 | 可选 stable migration profile | 用于换机的显式实时会话副本 | 否 | 需要客户端静止；不合并到 live root |
-| 完整 Codex archive | immutable object、snapshot、catalog、verification 和 receipt | 否 | 只有全部证据成立时才能授权 plan-driven prune |
+| 完整 archive | immutable object、snapshot、catalog、verification 和 receipt | 否 | 只有全部证据成立时才能授权 plan-driven prune |
 
 云同步目录或 NAS 可以承载 stable 或 archive 数据，但存储位置不会因此成为客户端实时 root。
 
@@ -103,15 +103,23 @@ stable 层把投影 imports、受管 extras、Vault 配置和 Tokscale custom pr
 `tar-zstd-shards-v1` manifest，并且只写到独立目标。
 
 该层保护统计连续性。可选 live-session profile 只是显式迁移副本，仍与日常 Tokscale 输入和
-可检索 Codex archive 分离。
+可检索 archive 分离。
 
 ## 完整归档
 
-archive 只扫描已配置的 Codex source（或显式 `file_tree` source）与允许的 session/index 文件。
+archive 扫描 Codex 来源的会话和索引文件、显式配置的 Antigravity 来源的对话及 brain 文件、
+Claude Code JSONL 文件，以及显式配置的 file tree。
 它用稳定 machine identity 与 source root 标识来源，把全部文件内容存入单一 `restic` 仓库
 （`<archive.root>/repo`），由 `restic` 原生提供内容分块去重（CDC）、zstd 压缩、认证加密与并发锁；
 Vault 侧发布绑定 `restic_snapshot_id` 的已校验 snapshot manifest，并生成 catalog segment
 支持快速离线查询与 staging 恢复。
+
+Antigravity 归档 `conversations/` 下直属的非 symlink 普通文件（`.pb`、`.db`、`.db-wal`、
+`.db-shm`），以及 `brain/` 下的非 symlink 普通文件，排除 `brain/tempmediaStorage`。
+会话由对话文件名及 `brain/<session-id>/` 标识。`brain/` 下的直属普通文件作为 opaque
+记录归档，并保留在本机。Antigravity 从 transcript 日志两端的 `created_at` 提取时间，读取首行
+与末尾最多 64 KiB。Claude Code 递归扫描非 symlink 的普通 `.jsonl` 文件，以不带扩展名的文件名为
+会话 ID，从 JSONL 首尾提取时间。两者缺少时间时都回退到文件 mtime。
 
 普通归档周期不重写或删除已有历史。深度校验同时验证已提交 manifest checksum、`restic ls` 成员
 存在性与字节长度，以及 `restic check --read-data` 数据包完整性。cycle 回执分别记录逻辑文件复用
@@ -132,10 +140,13 @@ Vault 侧发布绑定 `restic_snapshot_id` 的已校验 snapshot manifest，并�
 
 - 当前 source identity、metadata 和 checksum 一致；
 - 引用的 archive snapshot 已通过 deep verification；
-- 每个候选文件都有当前 projection coverage；
+- 普通 Codex JSONL 候选有当前 projection coverage；
 - verified stable mirror 覆盖 projection imports；
 - 不与 live session 或外部 hard link 共享；
 - 删除前后的 Tokscale 官方 preview 保持一致。
+
+Antigravity 按 source 接纳完整会话，删除前再次核对会话成员。Claude Code 和 file tree 仅支持归档
+和 staging 恢复。
 
 任何单独的 snapshot、stable mirror、projection 或成功测试都不能授权删除。
 
@@ -144,7 +155,7 @@ Vault 侧发布绑定 `restic_snapshot_id` 的已校验 snapshot manifest，并�
 - 维护机器 inventory、route 或 artifact transport
 - 提供多个可选 Tokscale 视图
 - 修改 Tokscale 或客户端上游
-- 在当前正式 Tokscale 包提供并经本仓批准来源格式前启用 Antigravity CLI 或 DeepSeek Harness
+- 在当前正式 Tokscale 包支持且 Vault 批准来源格式前，将 Antigravity CLI 或 DeepSeek Harness 纳入 Tokscale 投影
 - 把 provider 账单作为 Vault 计算结果
-- 直接恢复到实时 Codex home
+- 直接恢复到客户端实时 root
 - 为已退役流程保留兼容命令

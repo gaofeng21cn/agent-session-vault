@@ -20,6 +20,18 @@ from .archive_model import ArchiveFileRecord, ArchiveSource
 from .config import ArchiveSourceConfig, VaultConfig
 
 
+_ARCHIVE_CLIENTS = {
+    "codex_home": "codex",
+    "project_root": "codex",
+    "antigravity_root": "antigravity",
+    "claude_code": "claude",
+    "file_tree": "files",
+}
+_SQLITE_SUFFIXES = (".db-wal", ".db-shm", ".db")
+_ANTIGRAVITY_CONVERSATION_SUFFIXES = (*_SQLITE_SUFFIXES, ".pb")
+_JSONL_EDGE_BYTES = 64 * 1024
+
+
 @dataclass(frozen=True)
 class ScannedFile:
     source_path: Path
@@ -32,6 +44,7 @@ class ScannedSource:
     files: tuple[ScannedFile, ...]
     warnings: tuple[str, ...] = ()
     capture_root: Path | None = None
+    cold_age_days: int | None = None
 
 
 @dataclass(frozen=True)
@@ -172,6 +185,12 @@ def _relative_root(config: VaultConfig, path: Path, item: ArchiveSourceConfig) -
     home = config.paths.home.expanduser().resolve()
     workspace = config.paths.workspace_root.expanduser().resolve()
     resolved = path.resolve()
+    client = _ARCHIVE_CLIENTS[item.kind]
+    if client in {"antigravity", "claude"}:
+        base = home / (".gemini" if client == "antigravity" else ".claude")
+        if resolved.is_relative_to(base):
+            return resolved.relative_to(home).as_posix()
+        return Path(client, item.label or resolved.name).as_posix()
     if resolved == home / ".codex":
         return ".codex"
     try:
@@ -182,7 +201,7 @@ def _relative_root(config: VaultConfig, path: Path, item: ArchiveSourceConfig) -
 
 
 def _source_id(machine_id: str, relative_root: str, item: ArchiveSourceConfig) -> str:
-    client = "files" if item.kind == "file_tree" else "codex"
+    client = _ARCHIVE_CLIENTS[item.kind]
     identity = f"{machine_id}\0{client}\0{item.kind}\0{relative_root}".encode("utf-8")
     return f"source-{hashlib.sha256(identity).hexdigest()[:24]}"
 
@@ -223,6 +242,107 @@ def _iter_allowed_files(root: Path) -> Iterable[Path]:
         yield index_path
 
 
+def _antigravity_session_id(root: Path, path: Path) -> str | None:
+    parts = path.relative_to(root).parts
+    if parts[0] == "brain" and (len(parts) >= 3 or (len(parts) == 2 and path.is_symlink())):
+        return parts[1]
+    if parts[0] == "conversations" and len(parts) == 2:
+        for suffix in _ANTIGRAVITY_CONVERSATION_SUFFIXES:
+            if path.name.endswith(suffix):
+                session_id = path.name.removesuffix(suffix)
+                return session_id if session_id not in {"", ".", ".."} else None
+    return None
+
+
+def _iter_antigravity_files(root: Path, *, include_nonregular: bool = False) -> Iterable[Path]:
+    conversations = root / "conversations"
+    if not conversations.is_symlink() and conversations.is_dir():
+        for path in sorted(conversations.iterdir()):
+            if path.name.endswith(_ANTIGRAVITY_CONVERSATION_SUFFIXES) and (
+                include_nonregular or (not path.is_symlink() and path.is_file())
+            ):
+                yield path
+
+    brain = root / "brain"
+    if brain.is_symlink():
+        return
+
+    def walk_error(exc: OSError) -> None:
+        if include_nonregular and not isinstance(exc, FileNotFoundError):
+            raise exc
+
+    for directory, subdirs, filenames in os.walk(brain, onerror=walk_error):
+        parent = Path(directory)
+        for name in sorted(subdirs):
+            child = parent / name
+            if parent == brain and name == "tempmediaStorage":
+                subdirs.remove(name)
+            elif child.is_symlink():
+                if include_nonregular:
+                    yield child
+                subdirs.remove(name)
+        subdirs.sort()
+        for name in sorted(filenames):
+            if parent == brain and name == "tempmediaStorage":
+                continue
+            path = parent / name
+            if include_nonregular or (not path.is_symlink() and path.is_file()):
+                yield path
+
+
+def _iter_claude_code_files(root: Path) -> Iterable[Path]:
+    return (path for path in sorted(root.rglob("*.jsonl")) if not path.is_symlink() and path.is_file())
+
+
+def _jsonl_timestamp(line: bytes, keys: tuple[str, ...]) -> str | None:
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if isinstance(event, dict):
+        for key in keys:
+            timestamp = _timestamp(event.get(key))
+            if timestamp:
+                return timestamp
+    return None
+
+
+def _jsonl_edge_times(path: Path, keys: tuple[str, ...]) -> tuple[str | None, str | None]:
+    try:
+        with path.open("rb") as handle:
+            first = handle.readline(_JSONL_EDGE_BYTES + 1)
+            size = handle.seek(0, os.SEEK_END)
+            offset = max(0, size - _JSONL_EDGE_BYTES)
+            handle.seek(max(0, offset - 1))
+            tail = handle.read(_JSONL_EDGE_BYTES + 1)
+    except OSError:
+        return None, None
+    if offset:
+        tail = tail[1:] if tail.startswith(b"\n") else tail.partition(b"\n")[2]
+    start = _jsonl_timestamp(first, keys) if len(first) <= _JSONL_EDGE_BYTES else None
+    end = next(
+        (value for line in reversed(tail.split(b"\n")) if (value := _jsonl_timestamp(line, keys))),
+        None,
+    )
+    return start, end
+
+
+def _antigravity_times(root: Path, session_id: str) -> tuple[str | None, str | None]:
+    logs = root / "brain" / session_id / ".system_generated" / "logs"
+    if any(parent.is_symlink() for parent in (logs, *logs.parents) if parent.is_relative_to(root)):
+        return None, None
+    starts, ends = [], []
+    for name in ("transcript.jsonl", "transcript_full.jsonl"):
+        path = logs / name
+        if not path.is_symlink() and path.is_file():
+            start, end = _jsonl_edge_times(path, ("created_at",))
+            if start:
+                starts.append(start)
+            if end:
+                ends.append(end)
+    return min(starts, default=None), max(ends, default=None)
+
+
 def _relative_file(root: Path, path: Path) -> str:
     return path.relative_to(root).as_posix()
 
@@ -254,6 +374,19 @@ def _capture_file(path: Path, destination: Path) -> bool:
     return bool(remaining) or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
 
 
+def _capture_antigravity_file(path: Path, destination: Path, static_before: float) -> bool:
+    info = path.lstat()
+    if stat.S_ISREG(info.st_mode) and not path.name.endswith(_SQLITE_SUFFIXES) and info.st_mtime < static_before:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(path, destination, follow_symlinks=False)
+        except OSError:
+            pass
+        else:
+            return False
+    return _capture_file(path, destination)
+
+
 def _scan_source(
     config: VaultConfig,
     machine_id: str,
@@ -268,7 +401,7 @@ def _scan_source(
     source = ArchiveSource(
         source_id=_source_id(machine_id, relative_root, item),
         machine_id=machine_id,
-        client="files" if item.kind == "file_tree" else "codex",
+        client=_ARCHIVE_CLIENTS[item.kind],
         kind=item.kind,
         root_path=str(root),
         relative_root=relative_root,
@@ -278,7 +411,16 @@ def _scan_source(
     warnings: list[str] = []
     seen: set[Path] = set()
     captured = capture_root / source.source_id if capture_root is not None and item.kind != "file_tree" else None
-    candidates = sorted(root.rglob("*"), key=str) if item.kind == "file_tree" else _iter_allowed_files(root)
+    session_times: dict[str, tuple[str | None, str | None]] = {}
+    static_before = datetime.now(UTC).timestamp() - 300
+    if item.kind == "antigravity_root":
+        candidates = _iter_antigravity_files(root)
+    elif item.kind == "claude_code":
+        candidates = _iter_claude_code_files(root)
+    elif item.kind == "file_tree":
+        candidates = sorted(root.rglob("*"), key=str)
+    else:
+        candidates = _iter_allowed_files(root)
     for path in candidates:
         if path.is_symlink() or (captured is None and not path.is_file()):
             continue
@@ -290,30 +432,64 @@ def _scan_source(
         if captured is not None:
             read_path = captured / _relative_file(root, path)
             try:
-                capture_changed = _capture_file(path, read_path)
+                if item.kind == "antigravity_root":
+                    capture_changed = _capture_antigravity_file(path, read_path, static_before)
+                else:
+                    capture_changed = _capture_file(path, read_path)
             except FileNotFoundError:
+                if source.client == "antigravity":
+                    warnings.append(f"unstable:{path}")
+                    continue
                 # Codex archives by renaming sessions/<date>/<name> into this
                 # exact bucket. Capture its current bytes; never omit a member.
-                if item.kind == "file_tree" or path.relative_to(root).parts[0] != "sessions":
+                if source.client != "codex" or path.relative_to(root).parts[0] != "sessions":
                     raise
                 relocated = root / "archived_sessions" / path.name
                 capture_changed = _capture_file(relocated, read_path)
                 warnings.append(f"relocated-during-capture:{path}")
             if capture_changed:
                 warnings.append(f"unstable:{path}")
-        before = read_path.stat()
-        digest = _sha256_file(read_path)
-        after = read_path.stat()
+        try:
+            before = read_path.lstat() if source.client == "antigravity" else read_path.stat()
+            if source.client == "antigravity" and not stat.S_ISREG(before.st_mode):
+                warnings.append(f"unstable:{path}")
+                continue
+            digest = _sha256_file(read_path)
+            after = read_path.stat()
+        except FileNotFoundError:
+            if source.client != "antigravity":
+                raise
+            warnings.append(f"unstable:{path}")
+            continue
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             warnings.append(f"unstable:{path}")
         relative = Path(relative_root) / _relative_file(root, path)
+        time_source = "none"
         if item.kind == "file_tree":
             session_id = f"file-{hashlib.sha256(relative.as_posix().encode('utf-8')).hexdigest()[:24]}"
             start_at, end_at, parse_status = None, None, "opaque"
+        elif source.client in {"antigravity", "claude"}:
+            if source.client == "antigravity":
+                session_id = _antigravity_session_id(root, path)
+                if session_id is not None and session_id not in session_times:
+                    session_times[session_id] = _antigravity_times(root, session_id)
+                start_at, end_at = session_times.get(session_id, (None, None))
+                parse_status = "antigravity" if start_at or end_at else "opaque"
+                if session_id is None:
+                    session_id = f"file-{hashlib.sha256(relative.as_posix().encode('utf-8')).hexdigest()[:24]}"
+            else:
+                session_id = path.stem
+                start_at, end_at = _jsonl_edge_times(read_path, ("timestamp", "created_at"))
+                parse_status = "parsed" if start_at or end_at else "opaque"
+            mtime = datetime.fromtimestamp(after.st_mtime, UTC).isoformat()
+            time_source = "session_event" if start_at and end_at else "filesystem_mtime"
+            start_at, end_at = start_at or mtime, end_at or mtime
+            start_at, end_at = min(start_at, end_at), max(start_at, end_at)
         elif path.name == "session_index.jsonl":
             session_id, start_at, end_at, parse_status = "index", None, None, "index"
         else:
             session_id, start_at, end_at, parse_status = _record_metadata(read_path)
+            time_source = "session_event" if start_at else "none"
             if not session_id:
                 session_id = f"codex-{hashlib.sha256(relative.as_posix().encode('utf-8')).hexdigest()[:24]}"
         files.append(
@@ -326,13 +502,19 @@ def _scan_source(
                     sha256=digest,
                     start_at=start_at,
                     end_at=end_at,
-                    time_source="session_event" if start_at else "none",
+                    time_source=time_source,
                     parse_status=parse_status,
                     member=_relative_file(root, path),
                 ),
             )
         )
-    return ScannedSource(source=source, files=tuple(files), warnings=tuple(sorted(set(warnings))), capture_root=captured)
+    return ScannedSource(
+        source=source,
+        files=tuple(files),
+        warnings=tuple(sorted(set(warnings))),
+        capture_root=captured,
+        cold_age_days=item.cold_age_days,
+    )
 
 
 def scan_codex_sources(
@@ -356,3 +538,6 @@ def scan_codex_sources(
         sources=tuple(sorted(sources, key=lambda item: item.source.source_id)),
         missing_sources=tuple(sorted(missing)),
     )
+
+
+scan_archive_sources = scan_codex_sources
