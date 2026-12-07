@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/agent-session-vault-logo-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/agent-session-vault-logo.png" />
-    <img src="assets/branding/agent-session-vault-logo.png" alt="OPL Session Vault logo" width="132" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/agent-session-vault-logo-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/agent-session-vault-logo.webp" />
+    <img src="assets/branding/agent-session-vault-logo.webp" alt="OPL Session Vault logo" width="132" decoding="async" />
   </picture>
 </p>
 
@@ -20,9 +20,9 @@ OPL Session Vault v0.1.8 从已批准的 OPL Fleet 节点生成轻量用量投�
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/agent-session-vault-overview-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/agent-session-vault-overview.png" />
-    <img src="assets/branding/agent-session-vault-overview.png" alt="OPL Session Vault 会话统计与归档总览" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/agent-session-vault-overview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/agent-session-vault-overview.webp" />
+    <img src="assets/branding/agent-session-vault-overview.webp" alt="OPL Session Vault 会话统计与归档总览" width="100%" decoding="async" loading="lazy" />
   </picture>
 </p>
 

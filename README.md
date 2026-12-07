@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/agent-session-vault-logo-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/agent-session-vault-logo.png" />
-    <img src="assets/branding/agent-session-vault-logo.png" alt="OPL Session Vault logo" width="132" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/agent-session-vault-logo-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/agent-session-vault-logo.webp" />
+    <img src="assets/branding/agent-session-vault-logo.webp" alt="OPL Session Vault logo" width="132" decoding="async" />
   </picture>
 </p>
 
@@ -20,9 +20,9 @@ Snapshot staging uses zero-copy hardlinks on the same filesystem where supported
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/agent-session-vault-overview-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/agent-session-vault-overview.png" />
-    <img src="assets/branding/agent-session-vault-overview.png" alt="OPL Session Vault analytics & archive overview" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/agent-session-vault-overview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/agent-session-vault-overview.webp" />
+    <img src="assets/branding/agent-session-vault-overview.webp" alt="OPL Session Vault analytics & archive overview" width="100%" decoding="async" loading="lazy" />
   </picture>
 </p>
 
