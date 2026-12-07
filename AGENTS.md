@@ -1,7 +1,7 @@
 # Agent Session Vault Repository Guide
 
 This repository owns the local-first projection, Tokscale aggregation, stable
-analytics recovery, and full-fidelity Codex archive jobs that run with OPL
+analytics recovery, and full-fidelity multi-client archive jobs that run with OPL
 Fleet. OPL Fleet is the only multi-machine node, network, admission, dispatch,
 and artifact-transport control plane.
 
@@ -23,9 +23,11 @@ and artifact-transport control plane.
 - Treat the stable layer as a restore copy. Its default profile protects
   analytics continuity; live-session migration remains explicit and requires
   quiescent clients.
-- Keep full-fidelity Codex archives independent from projections and stable
+- Keep full-fidelity archives independent from projections and stable
   analytics. Archive cycles never prune; restore stays in staging; local prune
   requires a digest-protected plan and all runtime evidence.
+- Preserve Codex prune rules. Verify and prune Antigravity by whole session
+  within each source. Claude Code and file trees support archive and restore.
 - Treat Tokscale as a downstream exporter. Never patch it or run it outside
   the repository entrypoint. When package currentness matters, check it fresh
   or pass `AGENT_SESSION_VAULT_TOKSCALE_PACKAGE=<package>` explicitly.

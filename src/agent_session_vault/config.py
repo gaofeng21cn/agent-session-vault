@@ -25,7 +25,8 @@ ARCHIVE_KEYS = {
     "require_quiescent_for_prune",
     "password_file",
 }
-ARCHIVE_SOURCE_KEYS = {"path", "kind", "label"}
+ARCHIVE_SOURCE_KEYS = {"path", "kind", "label", "cold_age_days"}
+SUPPORTED_ARCHIVE_SOURCE_KINDS = {"codex_home", "project_root", "antigravity_root", "claude_code", "file_tree"}
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class ArchiveSourceConfig:
     path: str
     kind: str = "codex_home"
     label: str | None = None
+    cold_age_days: int | None = None
 
 
 @dataclass(frozen=True)
@@ -182,20 +184,25 @@ def load_config(config_path: Path | None = None) -> VaultConfig:
             continue
         if not isinstance(item, dict):
             raise ValueError(f"archive.source_paths[{index}] must be a non-empty string or table")
-        _reject_unknown_keys(item, ARCHIVE_SOURCE_KEYS, f"archive.source_paths[{index}]")
+        field = f"archive.source_paths[{index}]"
+        _reject_unknown_keys(item, ARCHIVE_SOURCE_KEYS, field)
         path_value = item.get("path")
         if not isinstance(path_value, str) or not path_value:
-            raise ValueError(f"archive.source_paths[{index}].path must be a non-empty string")
+            raise ValueError(f"{field}.path must be a non-empty string")
+        kind = _str_value(item.get("kind"), "codex_home", f"{field}.kind")
+        if kind not in SUPPORTED_ARCHIVE_SOURCE_KINDS:
+            raise ValueError(f"unsupported {field}.kind: {kind}")
+        source_cold_days = item.get("cold_age_days")
+        if source_cold_days is not None and (
+            type(source_cold_days) is not int or source_cold_days < 0
+        ):
+            raise ValueError(f"{field}.cold_age_days must be a non-negative integer")
         source_paths.append(
             ArchiveSourceConfig(
                 path=path_value,
-                kind=_str_value(
-                    item.get("kind"),
-                    "codex_home",
-                    f"archive.source_paths[{index}].kind",
-                )
-                or "codex_home",
-                label=_str_value(item.get("label"), None, f"archive.source_paths[{index}].label"),
+                kind=kind,
+                label=_str_value(item.get("label"), None, f"{field}.label"),
+                cold_age_days=source_cold_days,
             )
         )
 

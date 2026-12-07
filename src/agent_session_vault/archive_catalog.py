@@ -173,7 +173,7 @@ def query_catalog(
                 sha256=str(raw["sha256"]),
                 parse_status=str(raw.get("parse_status", "opaque")),
             )
-            if client and entry.client != client:
+            if client and client != "all" and entry.client != client:
                 continue
             if session_id and entry.session_id != session_id:
                 continue

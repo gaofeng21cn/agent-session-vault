@@ -138,7 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
     fleet.add_argument("--timeout-seconds", type=float, default=1800)
     fleet.add_argument("--json", action="store_true")
 
-    archive_parser = subparsers.add_parser("archive", help="Manage full-fidelity Codex archives")
+    archive_parser = subparsers.add_parser("archive", help="Manage full-fidelity multi-client archives")
     archive_sub = archive_parser.add_subparsers(dest="archive_command", required=True)
     archive_init = archive_sub.add_parser("init", help="Initialize the archive root")
     archive_init.add_argument("--json", action="store_true")
@@ -158,7 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
     archive_list.add_argument("--from", dest="from_at", default=None)
     archive_list.add_argument("--to", dest="to_at", default=None)
     archive_list.add_argument("--machine-id", default=None)
-    archive_list.add_argument("--client", default="codex")
+    archive_list.add_argument("--client", default="codex", help="Client: codex (default), antigravity, claude, files, or all")
     archive_list.add_argument("--session-id", default=None)
     archive_list.add_argument("--source-id", default=None)
     archive_list.add_argument("--json", action="store_true")
@@ -170,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     archive_plan_restore.add_argument("--from", dest="from_at", default=None)
     archive_plan_restore.add_argument("--to", dest="to_at", default=None)
     archive_plan_restore.add_argument("--machine-id", default=None)
-    archive_plan_restore.add_argument("--client", default="codex")
+    archive_plan_restore.add_argument("--client", default="codex", help="Client: codex (default), antigravity, claude, files, or all")
     archive_plan_restore.add_argument("--session-id", default=None)
     archive_plan_restore.add_argument("--source-id", default=None)
     archive_plan_restore.add_argument("--collision-policy", choices=["error", "overwrite"], default="error")
@@ -230,7 +230,12 @@ def main(argv: list[str] | None = None) -> int:
                 "staging_root": str(config.archive.staging_root),
                 "machine_id_path": str(config.archive.machine_id_path),
                 "source_paths": [
-                    {"path": item.path, "kind": item.kind, "label": item.label}
+                    {
+                        "path": item.path,
+                        "kind": item.kind,
+                        "label": item.label,
+                        **({"cold_age_days": item.cold_age_days} if item.cold_age_days is not None else {}),
+                    }
                     for item in config.archive.source_paths
                 ],
                 "require_quiescent_for_prune": config.archive.require_quiescent_for_prune,

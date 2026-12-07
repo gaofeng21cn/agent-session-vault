@@ -40,6 +40,41 @@ require_quiescent_for_prune = true
     assert config.archive.cadence_days == 14
     assert config.archive.cold_age_days == 30
     assert config.archive.source_paths[0].path == "~/.codex"
+    assert config.archive.source_paths[0].kind == "codex_home"
+    assert config.archive.source_paths[0].cold_age_days is None
+
+
+def test_load_multiclient_archive_sources(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        """
+[archive]
+source_paths = [
+  { path = ".gemini/antigravity", kind = "antigravity_root", cold_age_days = 0 },
+  { path = ".claude/projects", kind = "claude_code", label = "projects" },
+]
+""",
+        encoding="utf-8",
+    )
+    antigravity, claude = load_config(config_path).archive.source_paths
+    assert (antigravity.kind, antigravity.cold_age_days) == ("antigravity_root", 0)
+    assert (claude.kind, claude.label, claude.cold_age_days) == ("claude_code", "projects", None)
+
+
+@pytest.mark.parametrize("field", ['kind = "unknown"', 'kind = ""', 'kind = 5'])
+def test_reject_unsupported_archive_source_kind(tmp_path: Path, field: str) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(f'[archive]\nsource_paths = [{{path = "source", {field}}}]\n')
+    with pytest.raises(ValueError, match=r"archive\.source_paths\[0\]\.kind"):
+        load_config(config_path)
+
+
+@pytest.mark.parametrize("value", ["true", "-1", "1.5", '"7"'])
+def test_reject_invalid_archive_source_cold_age(tmp_path: Path, value: str) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(f'[archive]\nsource_paths = [{{path = "source", cold_age_days = {value}}}]\n')
+    with pytest.raises(ValueError, match=r"cold_age_days must be a non-negative integer"):
+        load_config(config_path)
 
 
 @pytest.mark.parametrize(
