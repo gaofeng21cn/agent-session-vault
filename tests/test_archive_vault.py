@@ -1086,3 +1086,24 @@ def test_multi_source_prune_and_due_check_run_repo_check_once(tmp_path: Path, mo
     result = apply_prune_plan(config, plan, preview_runner=_preview)
     assert result["status"] == "verified"
     assert calls == [(True, True), (True, False)]
+
+
+def test_antigravity_capture_copies_recent_files_within_24h_to_isolate_live_writes(tmp_path: Path) -> None:
+    config_path, codex, _ = _config(tmp_path)
+    root = codex.parent / ".gemini/antigravity"
+    _archive_source_paths(config_path, f'{{path = "{root}", kind = "antigravity_root"}}')
+    config = load_config(config_path)
+    init_backend(config)
+
+    recent_time = datetime.now(UTC) - timedelta(minutes=10)
+    _, transcript, _ = _antigravity_session(root, "live-idle-10m", recent_time)
+    built = build_snapshot(config, machine_id=_current_machine_id(config))
+    manifest = built.manifests[0]
+    payload = built.staging_root / manifest.source.source_id / "payload"
+    staged = payload / transcript.relative_to(root)
+    assert not staged.samefile(transcript)
+
+    transcript.write_text('{"created_at":"2026-09-20T00:00:00Z"}\n{"updated":true}\n', encoding="utf-8")
+    published = publish_snapshot(config, built.staging_root)
+    assert len(published) == 1
+    assert any(item.member == transcript.relative_to(root).as_posix() for item in published[0].manifests[0].files)

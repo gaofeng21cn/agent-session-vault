@@ -30,6 +30,7 @@ _ARCHIVE_CLIENTS = {
 _SQLITE_SUFFIXES = (".db-wal", ".db-shm", ".db")
 _ANTIGRAVITY_CONVERSATION_SUFFIXES = (*_SQLITE_SUFFIXES, ".pb")
 _JSONL_EDGE_BYTES = 64 * 1024
+_ANTIGRAVITY_STATIC_LINK_AGE_SECONDS = 86400
 
 
 @dataclass(frozen=True)
@@ -412,7 +413,7 @@ def _scan_source(
     seen: set[Path] = set()
     captured = capture_root / source.source_id if capture_root is not None and item.kind != "file_tree" else None
     session_times: dict[str, tuple[str | None, str | None]] = {}
-    static_before = datetime.now(UTC).timestamp() - 300
+    static_before = datetime.now(UTC).timestamp() - _ANTIGRAVITY_STATIC_LINK_AGE_SECONDS
     if item.kind == "antigravity_root":
         candidates = _iter_antigravity_files(root)
     elif item.kind == "claude_code":
