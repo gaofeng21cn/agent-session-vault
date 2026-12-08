@@ -39,7 +39,7 @@ OPL Session Vault v0.1.8 从已批准的 OPL Fleet 节点生成轻量用量投�
 
 ## 安装
 
-应用目录使用正式名称 **OPL Session Vault**、Package ID
+应用目录使用正式名称 **OPL Session Vault**（源码仓 `gaofeng21cn/opl-session-vault`）、稳定 Package ID
 `agent-session-vault` 和 `opl-package.json` 中的版本。通过 OPL 软件中心或同一
 CLI 管理正式 Package：
 

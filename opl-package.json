@@ -19,7 +19,7 @@
     "publisher": "gaofeng21cn",
     "license": "Apache-2.0",
     "icon": "assets/branding/agent-session-vault-logo.png",
-    "repository": "https://github.com/gaofeng21cn/agent-session-vault"
+    "repository": "https://github.com/gaofeng21cn/opl-session-vault"
   },
   "dependencies": {
     "opl_base": "^2.0.0"

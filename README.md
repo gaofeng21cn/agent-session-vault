@@ -40,8 +40,8 @@ repository rather than duplicated in local machine configuration.
 
 ## Install
 
-The application catalog identifies this product as **OPL Session Vault**,
-with Package ID `agent-session-vault` and version from `opl-package.json`.
+The application catalog identifies this product as **OPL Session Vault** (`gaofeng21cn/opl-session-vault`),
+with stable Package ID `agent-session-vault` and version from `opl-package.json`.
 Use OPL Software Center or its CLI for the released Package:
 
 ```bash
