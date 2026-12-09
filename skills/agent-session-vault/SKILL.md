@@ -22,7 +22,8 @@ python3 <package-root>/vault.py config --json
 
 下表中的 `agent-session-vault` 均指上述同包入口；独立 CLI 安装仍供终端用户使用。
 Package 入口或 Python 版本不可用时报告所缺依赖。真实配置默认位于
-`~/.config/agent-session-vault/config.toml`，不要输出完整私有配置。
+`~/Library/Application Support/OPL/config/opl-session-vault/config.toml`（Linux 为
+`~/.config/opl/opl-session-vault/config.toml`；若旧版 `~/.config/agent-session-vault/` 已存在且新目录为空，则无符号链接平滑回退），不要输出完整私有配置。
 
 OPL Fleet 是节点、网络、准入、任务投放和产物传输的唯一来源。不要复制节点清单、读取 Fleet
 私有 route，或用裸 IP 替换既有 node identity。

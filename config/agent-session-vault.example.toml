@@ -9,13 +9,17 @@ stable_root = "~/agent-session-vault/stable"
 # Full-fidelity multi-client archives are separate from the Tokscale projection.
 # The root may be a local directory or a mounted NAS directory. Initialize it
 # with agent-session-vault archive init before the first snapshot.
+# On macOS, omitting staging_root / machine_id_path / password_file defaults to
+# ~/Library/Caches/com.onepersonlab.opl-session-vault/archive-staging and
+# ~/Library/Application Support/OPL/config/opl-session-vault/ (falling back
+# cleanly without symlinks to ~/.config/agent-session-vault/ when populated).
 [archive]
 root = "/Volumes/YourNAS/agent-session-vault"
 cadence_days = 14
 cold_age_days = 30
-staging_root = "~/.cache/agent-session-vault/archive-staging"
-machine_id_path = "~/.config/agent-session-vault/machine-id"
-password_file = "~/.config/agent-session-vault/restic-password"
+staging_root = "~/Library/Caches/com.onepersonlab.opl-session-vault/archive-staging"
+machine_id_path = "~/Library/Application Support/OPL/config/opl-session-vault/machine-id"
+password_file = "~/Library/Application Support/OPL/config/opl-session-vault/restic-password"
 require_quiescent_for_prune = true
 
 # Leave empty to use ~/.codex plus discovered workspace .codex roots.

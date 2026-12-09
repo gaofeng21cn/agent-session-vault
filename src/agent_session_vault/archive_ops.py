@@ -27,6 +27,7 @@ from .archive_model import (
 )
 from .archive_sources import ArchiveScanResult, scan_codex_sources
 from .config import VaultConfig
+from .opl_paths import resolve_active_config_dir
 
 
 @dataclass(frozen=True)
@@ -515,7 +516,7 @@ def archive_cycle(
     if archive_backend(config).maintenance_path.exists():
         return ArchiveCycleResult("busy", machine_id or "unknown", None, (), (), "archive_maintenance_in_progress")
     resolved_machine_id = machine_id or "unknown"
-    state_path = config.paths.home.expanduser() / ".config" / "agent-session-vault" / "archive-cycle-state.json"
+    state_path = resolve_active_config_dir(config.paths.home.expanduser()) / "archive-cycle-state.json"
     lock_path = state_path.with_name("archive-cycle.lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as lock_file:

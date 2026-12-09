@@ -15,6 +15,7 @@ from .archive import sha256_file
 from .archive_backend import ArchiveBackendError
 from .archive_prune import load_prune_plan
 from .config import VaultConfig
+from .opl_paths import resolve_active_config_dir
 
 
 def read_json(path: Path) -> dict:
@@ -38,7 +39,7 @@ def write_json(path: Path, value: object, *, exclusive: bool = True) -> None:
 
 
 def local_root(config: VaultConfig) -> Path:
-    return config.paths.home / ".config/agent-session-vault"
+    return resolve_active_config_dir(config.paths.home)
 
 
 def tools_for(config: VaultConfig) -> tuple[str, str, str]:

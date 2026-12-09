@@ -21,6 +21,7 @@ from agent_session_vault.archive_sources import scan_codex_sources
 from agent_session_vault.archive_catalog import query_catalog
 from agent_session_vault.cli import main
 from agent_session_vault.config import load_config
+from agent_session_vault.opl_paths import resolve_active_config_dir
 from agent_session_vault.stable import mirror_stable_layer
 
 
@@ -702,7 +703,7 @@ def test_archive_cycle_returns_terminal_failure_without_publishing_incomplete_sn
     config = load_config(config_path)
     _write_session(source / "archived_sessions/old.jsonl", "session-old", "old")
     init_backend(config)
-    state = config.paths.home / ".config/agent-session-vault/archive-cycle-state.json"
+    state = resolve_active_config_dir(config.paths.home) / "archive-cycle-state.json"
     state.parent.mkdir(parents=True, exist_ok=True)
     state.write_text('{"last_verified_at":"2026-01-01T00:00:00Z"}\n')
     before = state.read_bytes()
@@ -934,7 +935,7 @@ def test_archive_cycle_reports_partial_when_staging_cleanup_fails(tmp_path: Path
     assert result.reason == "staging_cleanup_failed"
     assert result.staging_cleanup == "failed"
     assert (config.archive.staging_root / result.cycle_id).is_dir()
-    assert not (config.paths.home / ".config" / "agent-session-vault" / "archive-cycle-state.json").exists()
+    assert not (resolve_active_config_dir(config.paths.home) / "archive-cycle-state.json").exists()
     receipts = [json.loads(path.read_text(encoding="utf-8")) for path in (config.archive.root / "receipts").rglob("*.json")]
     cycle_receipt = next(item for item in receipts if item["operation"] == "archive-cycle")
     assert cycle_receipt["status"] == "partial"
