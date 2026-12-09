@@ -136,3 +136,33 @@ stable_root = "{tmp_path / 'stable'}"
     assert ("codex", workspace / "project" / ".codex") not in view.extra_dirs
     assert ("codex", extras / "unmanaged" / "codex") not in view.extra_dirs
     assert all(home / ".codex" != path for _, path in view.extra_dirs)
+
+
+def test_opl_paths_four_way_contract_and_legacy_fallback(tmp_path: Path) -> None:
+    from agent_session_vault.opl_paths import (
+        opl_cache_dir,
+        opl_config_dir,
+        opl_data_dir,
+        opl_logs_dir,
+        resolve_active_config_dir,
+    )
+
+    home = tmp_path / "home"
+    assert opl_config_dir(home, {}, "darwin") == home / "Library/Application Support/OPL/config/opl-session-vault"
+    assert opl_data_dir(home, {}, "darwin") == home / "Library/Application Support/OPL/data/opl-session-vault"
+    assert opl_cache_dir(home, {}, "darwin") == home / "Library/Caches/com.onepersonlab.opl-session-vault"
+    assert opl_logs_dir(home, {}, "darwin") == home / "Library/Logs/OPL/opl-session-vault"
+
+    # Fresh home defaults to canonical OPL config directory
+    assert resolve_active_config_dir(home, {}, "darwin") == opl_config_dir(home, {}, "darwin")
+
+    # Legacy veteran home without canonical config falls back cleanly without symlinks
+    legacy = home / ".config/agent-session-vault"
+    legacy.mkdir(parents=True)
+    assert resolve_active_config_dir(home, {}, "darwin") == legacy
+
+    # Canonical config.toml takes precedence once populated
+    canonical = opl_config_dir(home, {}, "darwin")
+    canonical.mkdir(parents=True)
+    (canonical / "config.toml").write_text("", encoding="utf-8")
+    assert resolve_active_config_dir(home, {}, "darwin") == canonical

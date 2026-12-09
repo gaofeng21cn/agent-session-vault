@@ -4,8 +4,10 @@ from dataclasses import dataclass
 from pathlib import Path
 import tomllib
 
+from .opl_paths import opl_cache_dir, resolve_active_config_dir, resolve_default_config_path
 
-DEFAULT_CONFIG_PATH = Path.home() / ".config" / "agent-session-vault" / "config.toml"
+
+DEFAULT_CONFIG_PATH = resolve_default_config_path()
 TOP_LEVEL_KEYS = {"paths", "archive"}
 PATH_KEYS = {
     "home",
@@ -56,7 +58,7 @@ class ArchiveConfig:
     machine_id_path: Path
     source_paths: tuple[ArchiveSourceConfig, ...]
     require_quiescent_for_prune: bool
-    password_file: Path = Path.home() / ".config" / "agent-session-vault" / "restic-password"
+    password_file: Path = resolve_active_config_dir() / "restic-password"
 
 
 @dataclass(frozen=True)
@@ -114,7 +116,7 @@ def _bool_value(raw: object, fallback: bool, field: str) -> bool:
 
 
 def load_config(config_path: Path | None = None) -> VaultConfig:
-    path = (config_path or DEFAULT_CONFIG_PATH).expanduser()
+    path = (config_path or resolve_default_config_path()).expanduser()
     raw: dict[str, object] = {}
     if path.exists():
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -154,19 +156,20 @@ def load_config(config_path: Path | None = None) -> VaultConfig:
     )
     cadence_days = _int_value(archive_raw.get("cadence_days"), 14, "archive.cadence_days")
     cold_age_days = _int_value(archive_raw.get("cold_age_days"), 30, "archive.cold_age_days")
+    active_cfg_dir = resolve_active_config_dir(home)
     staging_root = _path_value(
         archive_raw.get("staging_root"),
-        home / ".cache" / "agent-session-vault" / "archive-staging",
+        opl_cache_dir(home) / "archive-staging",
         "archive.staging_root",
     )
     machine_id_path = _path_value(
         archive_raw.get("machine_id_path"),
-        home / ".config" / "agent-session-vault" / "machine-id",
+        active_cfg_dir / "machine-id",
         "archive.machine_id_path",
     )
     password_file = _path_value(
         archive_raw.get("password_file"),
-        home / ".config" / "agent-session-vault" / "restic-password",
+        active_cfg_dir / "restic-password",
         "archive.password_file",
     )
 
