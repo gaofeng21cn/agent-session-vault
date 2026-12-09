@@ -1,6 +1,7 @@
 """OPL family 4-way directory contract for OPL Session Vault."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 from pathlib import Path
 import subprocess
@@ -10,13 +11,25 @@ SLUG = "opl-session-vault"
 LEGACY_CONFIG_DIR_NAME = "agent-session-vault"
 
 
+def _resolve_home_and_env(
+    home: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, Mapping[str, str]]:
+    process_home = Path.home().expanduser()
+    resolved_home = process_home if home is None else home.expanduser()
+    if env is not None:
+        return resolved_home, env
+    if home is not None and resolved_home != process_home:
+        return resolved_home, {}
+    return resolved_home, os.environ
+
+
 def opl_family_root(
     home: Path | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> Path:
-    resolved_home = (home or Path.home()).expanduser()
-    resolved_env = os.environ if env is None else env
+    resolved_home, resolved_env = _resolve_home_and_env(home, env)
     resolved_platform = sys.platform if platform is None else platform
     override = resolved_env.get("OPL_HOME", "").strip()
     if override:
@@ -30,11 +43,10 @@ def opl_family_root(
 
 def opl_config_dir(
     home: Path | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> Path:
-    resolved_home = (home or Path.home()).expanduser()
-    resolved_env = os.environ if env is None else env
+    resolved_home, resolved_env = _resolve_home_and_env(home, env)
     resolved_platform = sys.platform if platform is None else platform
     override = resolved_env.get("OPL_CONFIG_HOME", "").strip()
     if override:
@@ -48,11 +60,10 @@ def opl_config_dir(
 
 def opl_data_dir(
     home: Path | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> Path:
-    resolved_home = (home or Path.home()).expanduser()
-    resolved_env = os.environ if env is None else env
+    resolved_home, resolved_env = _resolve_home_and_env(home, env)
     resolved_platform = sys.platform if platform is None else platform
     override = resolved_env.get("OPL_DATA_HOME", "").strip()
     if override:
@@ -66,11 +77,10 @@ def opl_data_dir(
 
 def opl_state_dir(
     home: Path | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> Path:
-    resolved_home = (home or Path.home()).expanduser()
-    resolved_env = os.environ if env is None else env
+    resolved_home, resolved_env = _resolve_home_and_env(home, env)
     resolved_platform = sys.platform if platform is None else platform
     override = resolved_env.get("OPL_STATE_HOME", "").strip()
     if override:
@@ -84,11 +94,10 @@ def opl_state_dir(
 
 def opl_cache_dir(
     home: Path | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> Path:
-    resolved_home = (home or Path.home()).expanduser()
-    resolved_env = os.environ if env is None else env
+    resolved_home, resolved_env = _resolve_home_and_env(home, env)
     resolved_platform = sys.platform if platform is None else platform
     override = resolved_env.get("OPL_CACHE_HOME", "").strip()
     if override:
@@ -102,11 +111,10 @@ def opl_cache_dir(
 
 def opl_logs_dir(
     home: Path | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> Path:
-    resolved_home = (home or Path.home()).expanduser()
-    resolved_env = os.environ if env is None else env
+    resolved_home, resolved_env = _resolve_home_and_env(home, env)
     resolved_platform = sys.platform if platform is None else platform
     override = resolved_env.get("OPL_LOG_HOME", "").strip()
     if override:
@@ -140,12 +148,12 @@ def legacy_config_dir(home: Path | None = None) -> Path:
 
 def resolve_active_config_dir(
     home: Path | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> Path:
     """Returns canonical OPL config dir when populated, else falls back cleanly to legacy ~/.config/agent-session-vault without symlinks."""
-    resolved_home = (home or Path.home()).expanduser()
-    canonical = opl_config_dir(resolved_home, env, platform)
+    resolved_home, resolved_env = _resolve_home_and_env(home, env)
+    canonical = opl_config_dir(resolved_home, resolved_env, platform)
     legacy = legacy_config_dir(resolved_home)
     if canonical.is_dir() and any(canonical.iterdir()):
         return canonical
@@ -156,7 +164,7 @@ def resolve_active_config_dir(
 
 def resolve_default_config_path(
     home: Path | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
     platform: str | None = None,
 ) -> Path:
     return resolve_active_config_dir(home, env, platform) / "config.toml"

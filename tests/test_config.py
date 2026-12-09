@@ -166,3 +166,14 @@ def test_opl_paths_four_way_contract_and_legacy_fallback(tmp_path: Path) -> None
     canonical.mkdir(parents=True)
     (canonical / "config.toml").write_text("", encoding="utf-8")
     assert resolve_active_config_dir(home, {}, "darwin") == canonical
+
+
+def test_opl_paths_isolates_explicit_home_from_ambient_xdg_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_session_vault.opl_paths import opl_config_dir, resolve_active_config_dir
+
+    ambient_xdg = tmp_path / "runner-xdg-config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(ambient_xdg))
+    isolated_home = tmp_path / "isolated-home"
+    assert opl_config_dir(isolated_home, platform="linux") == isolated_home / ".config/opl/opl-session-vault"
+    assert resolve_active_config_dir(isolated_home, platform="linux") == isolated_home / ".config/opl/opl-session-vault"
+
