@@ -12,6 +12,7 @@ readme = "README.md"
 
 [project.scripts]
 agent-session-vault = "agent_session_vault.cli:main"
+opl-session-vault = "agent_session_vault.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.12"]
