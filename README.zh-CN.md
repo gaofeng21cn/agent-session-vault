@@ -12,7 +12,7 @@
 
 <p align="center"><strong>会话用量统计与可恢复归档。</strong></p>
 
-OPL Session Vault v0.1.8 从已批准的 OPL Fleet 节点生成轻量用量投影，由控制节点向 Tokscale 提交一次聚合结果。Tokscale 读取受管视图。
+OPL Session Vault 从已批准的 OPL Fleet 节点生成轻量用量投影，基于本地 SQLite FTS5 提供跨机会话全文检索，并由控制节点向 Tokscale 提交一次聚合结果。Tokscale 读取受管视图。
 
 完整归档逐字节保留原始载荷。Codex 和 Antigravity 全家族支持按会话归档、staging 恢复，以及对符合条件的本机数据进行经审阅的裁剪。Claude Code 与 OpenClaw（`openclaw_root`，支持在线 SQLite 一致性快照）支持归档和 staging 恢复。其他目录可显式配置为 `file_tree` 来源，按原样归档。[归档来源配置](docs/zh/CONFIGURATION.md)
 

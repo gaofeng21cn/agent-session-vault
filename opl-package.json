@@ -2,7 +2,7 @@
   "schema_version": "opl.package.v2",
   "identity": {
     "id": "agent-session-vault",
-    "version": "0.4.0",
+    "version": "0.5.0",
     "intent": "extension",
     "name": {
       "zh-CN": "OPL Session Vault",
@@ -29,7 +29,7 @@
       {
         "id": "agent-session-vault",
         "path": "./skills/agent-session-vault",
-        "exposure": "default"
+        "exposure": "opt_in"
       }
     ],
     "module_ids": [
@@ -42,7 +42,18 @@
         "./app_contribution.py"
       ],
       "transport": "stdin_json_stdout_json"
-    }
+    },
+    "mcp_servers": [
+      {
+        "id": "agent-session-vault",
+        "transport": "stdio",
+        "command": "python3",
+        "args": [
+          "./vault.py",
+          "mcp"
+        ]
+      }
+    ]
   },
   "ui": {
     "declarative": {

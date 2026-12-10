@@ -165,7 +165,13 @@ def test_v2_manifest_declares_vault_resources_and_read_only_views():
     assert provides["skills"] == [{
         "id": "agent-session-vault",
         "path": "./skills/agent-session-vault",
-        "exposure": "default",
+        "exposure": "opt_in",
+    }]
+    assert provides["mcp_servers"] == [{
+        "id": "agent-session-vault",
+        "transport": "stdio",
+        "command": "python3",
+        "args": ["./vault.py", "mcp"],
     }]
     assert (root / provides["skills"][0]["path"] / "SKILL.md").is_file()
 

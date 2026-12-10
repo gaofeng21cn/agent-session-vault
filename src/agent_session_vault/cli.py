@@ -25,6 +25,7 @@ from .daily_ops import DEFAULT_CLIENTS, run_daily_tokscale
 from .fleet import sync_fleet
 from .local_codex import sync_local_codex_sources
 from .projection import local_home_projection_payload, refresh_local_home_projection
+from .search import refresh_search_index, search_sessions
 from .stable import (
     default_stable_root,
     migration_plan_payload,
@@ -224,6 +225,22 @@ def build_parser() -> argparse.ArgumentParser:
     compact.add_argument("--repack-small", action="store_true")
     compact.add_argument("--machine-id", default=None)
     compact.add_argument("--json", action="store_true")
+
+    search_parser = subparsers.add_parser(
+        "search",
+        help="Full-text BM25 search across local and Fleet-synced sessions using SQLite FTS5",
+    )
+    search_parser.add_argument("query", nargs="?", default="", help="Keywords or error phrase to search")
+    search_parser.add_argument("--client", default="all", help="Filter by client (codex, claude, antigravity, openclaw, all)")
+    search_parser.add_argument("--machine-id", default=None, help="Filter by machine / Fleet node ID")
+    search_parser.add_argument("--limit", type=int, default=20)
+    search_parser.add_argument("--db-path", type=Path, default=None)
+    search_parser.add_argument("--root", action="append", type=Path, default=[])
+    search_parser.add_argument("--reindex", action=argparse.BooleanOptionalAction, default=True)
+    search_parser.add_argument("--rebuild-only", action="store_true")
+    search_parser.add_argument("--json", action="store_true")
+
+    subparsers.add_parser("mcp", help="Serve the read-only stdio MCP server for cross-session search")
     return parser
 
 
@@ -608,6 +625,43 @@ def main(argv: list[str] | None = None) -> int:
             _json_dump(payload) if args.json else print(payload)
             return 2
         _json_dump(payload) if args.json else print(payload)
+        return 0
+
+    if args.command == "mcp":
+        from .mcp_server import serve_stdio
+        return serve_stdio(config_path=args.config)
+
+    if args.command == "search":
+        extra_roots = list(args.root) if args.root else None
+        if args.rebuild_only:
+            payload = refresh_search_index(
+                config,
+                db_path=args.db_path,
+                roots=extra_roots,
+                force_rebuild=True,
+            )
+            _json_dump(payload) if args.json else print(payload)
+            return 0
+        try:
+            payload = search_sessions(
+                config,
+                args.query,
+                client=args.client,
+                machine_id=args.machine_id,
+                limit=args.limit,
+                reindex=args.reindex,
+                db_path=args.db_path,
+                roots=extra_roots,
+            )
+        except ValueError as exc:
+            _json_dump({"status": "failed", "error": str(exc)})
+            return 2
+        if args.json:
+            _json_dump(payload)
+        else:
+            for hit in payload["hits"]:
+                print(f"[{hit['client']}@{hit['machine_id']}] {hit['session_id']}\t{hit['snippet']}")
+            print(f"total_hits\t{payload['count']}")
         return 0
 
     parser.print_help()

@@ -12,7 +12,7 @@
 
 <p align="center"><strong>Session analytics and recoverable archives.</strong></p>
 
-OPL Session Vault v0.1.8 builds lightweight usage projections from approved OPL Fleet nodes and submits aggregate usage to Tokscale once from the controller. Tokscale reads the managed view.
+OPL Session Vault builds lightweight usage projections from approved OPL Fleet nodes, indexes cross-machine sessions into a local SQLite FTS5 full-text search vault, and submits aggregate usage to Tokscale once from the controller. Tokscale reads the managed view.
 
 The full-fidelity archive preserves original payloads byte for byte. Codex and the Antigravity family support session-aware archiving, staging restore, and reviewed pruning of eligible local data. Claude Code and OpenClaw (`openclaw_root` with consistent online SQLite snapshots) support archiving and staging restore. Explicit `file_tree` sources archive other directories as-is. [Archive source configuration](docs/en/CONFIGURATION.md)
 
