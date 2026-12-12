@@ -1,6 +1,7 @@
 """Restic-backed stable analytics and optional migration mirror."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
@@ -117,14 +118,36 @@ def _stable_repo(
 
 
 def snapshot_directory(source: Path) -> PackedSourceSnapshot:
-    if source.is_file():
-        stat = source.stat()
-        return PackedSourceSnapshot(entries={"": (stat.st_size, stat.st_mtime_ns)}, is_file=True)
+    try:
+        st = os.lstat(source)
+    except OSError:
+        return PackedSourceSnapshot(entries={}, is_file=False)
+    if not os.path.isdir(source):
+        if os.path.islink(source):
+            st = source.stat()
+        return PackedSourceSnapshot(entries={"": (st.st_size, st.st_mtime_ns)}, is_file=True)
+    root_str = os.fspath(source)
+    prefix_len = len(root_str) if root_str.endswith(os.sep) else len(root_str) + len(os.sep)
+    need_posix = os.sep != "/"
     entries: dict[str, tuple[int, int]] = {}
-    for child in source.rglob("*"):
-        if child.is_file() and not child.is_symlink():
-            stat = child.stat()
-            entries[child.relative_to(source).as_posix()] = (stat.st_size, stat.st_mtime_ns)
+    stack = [root_str]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        est = entry.stat(follow_symlinks=False)
+                        rel = entry.path[prefix_len:]
+                        if need_posix:
+                            rel = rel.replace(os.sep, "/")
+                        entries[rel] = (est.st_size, est.st_mtime_ns)
+        except OSError:
+            continue
     return PackedSourceSnapshot(entries=entries, is_file=False)
 
 
@@ -706,19 +729,44 @@ def restore_stable_layer(
     }
 
 
-def migration_plan_payload(config: VaultConfig, *, stable_root: Path | None = None) -> dict[str, object]:
+def migration_plan_payload(
+    config: VaultConfig,
+    *,
+    stable_root: Path | None = None,
+    include_live_sessions: bool = True,
+) -> dict[str, object]:
     root = (stable_root or default_stable_root(config)).expanduser()
-    all_items = stable_mirror_items(config, root, include_live_sessions=True)
+    all_items = stable_mirror_items(config, root, include_live_sessions=include_live_sessions)
     analytics_labels = {item.label for item in stable_mirror_items(config, root)}
+
+    manifest_path = root / "stable-layer-manifest.json"
+    manifest: dict[str, object] | None = None
+    manifest_error: str | None = None
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = loaded if isinstance(loaded, dict) else None
+        except (OSError, json.JSONDecodeError) as exc:
+            manifest_error = f"{type(exc).__name__}: {exc}"
+
+    def _inspect_item(item: StableMirrorItem) -> tuple[bool, PackedSourceSnapshot | None, str | None]:
+        exists = item.source.exists()
+        if not exists:
+            return False, None, None
+        snap = snapshot_directory(item.source)
+        return True, snap, snap.fingerprint
+
+    max_workers = min(8, max(1, len(all_items)))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        inspected = list(pool.map(_inspect_item, all_items))
+
     item_payloads: list[dict[str, object]] = []
     analytics_bytes = 0
     analytics_files = 0
     live_bytes = 0
     live_files = 0
 
-    for item in all_items:
-        exists = item.source.exists()
-        snapshot = snapshot_directory(item.source) if exists else None
+    for item, (exists, snapshot, fingerprint) in zip(all_items, inspected, strict=True):
         source_bytes = snapshot.total_bytes if snapshot else 0
         source_files = snapshot.total_files if snapshot else 0
         profile = "analytics" if item.label in analytics_labels else "migration"
@@ -735,7 +783,7 @@ def migration_plan_payload(config: VaultConfig, *, stable_root: Path | None = No
                 "source_exists": exists,
                 "source_bytes": source_bytes,
                 "source_files": source_files,
-                "source_manifest_fingerprint": snapshot.fingerprint if snapshot else None,
+                "source_manifest_fingerprint": fingerprint,
             }
         )
         if profile == "analytics":
@@ -745,26 +793,41 @@ def migration_plan_payload(config: VaultConfig, *, stable_root: Path | None = No
             live_bytes += source_bytes
             live_files += source_files
 
-    manifest_path = root / "stable-layer-manifest.json"
-    manifest: dict[str, object] | None = None
-    manifest_error: str | None = None
-    if manifest_path.is_file():
-        try:
-            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest = loaded if isinstance(loaded, dict) else None
-        except (OSError, json.JSONDecodeError) as exc:
-            manifest_error = f"{type(exc).__name__}: {exc}"
+    item_by_label = {str(item["label"]): item for item in item_payloads}
+    existing_analytics_check = {
+        str(item["label"])
+        for item in item_payloads
+        if item["profile"] == "analytics" and item["source_exists"] is True
+    }
+    manifest_by_label: dict[str, dict[str, object]] = {}
+    if manifest and manifest.get("status") == "verified" and isinstance(manifest.get("items"), list):
+        for raw_item in manifest["items"]:
+            if isinstance(raw_item, dict) and isinstance(raw_item.get("label"), str):
+                manifest_by_label[raw_item["label"]] = raw_item
 
+    def _fingerprint_matches(label: str) -> bool:
+        raw_item = manifest_by_label.get(label)
+        current_item = item_by_label.get(label)
+        if raw_item is None or current_item is None:
+            return False
+        return (
+            raw_item.get("coverage_status") == "verified"
+            and raw_item.get("archive_format") == STABLE_ARCHIVE_FORMAT
+            and raw_item.get("source_manifest_fingerprint") == current_item["source_manifest_fingerprint"]
+        )
+
+    analytics_fingerprints_ok = bool(manifest and manifest.get("status") == "verified") and all(
+        _fingerprint_matches(lbl) for lbl in existing_analytics_check
+    )
     repo = _stable_repo(
         root,
         password_file=config.archive.password_file,
         cache_dir=config.archive.staging_root / ".restic-cache",
     )
-    existing_snaps = _existing_snapshot_ids(repo) if manifest and manifest.get("status") == "verified" else set()
+    existing_snaps = _existing_snapshot_ids(repo) if analytics_fingerprints_ok else set()
 
-    item_by_label = {str(item["label"]): item for item in item_payloads}
     covered_labels: set[str] = set()
-    if manifest and manifest.get("status") == "verified":
+    if analytics_fingerprints_ok:
         manifest_items = manifest.get("items")
         if isinstance(manifest_items, list):
             for raw_item in manifest_items:

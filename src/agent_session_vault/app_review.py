@@ -12,7 +12,7 @@ from .archive_ops import archive_backend
 from .archive_prune import PRUNE_PLAN_SCHEMA, _stable_imports_fingerprint, _verify_entry, load_prune_plan
 from .archive_restore import load_restore_plan
 from .config import VaultConfig, load_config
-from .stable import migration_plan_payload
+from .stable import default_stable_root, migration_plan_payload
 
 REF = "agent.session.vault.v1#review"
 STATUS_REF = "agent.session.vault.v1#status"
@@ -88,12 +88,26 @@ def _receipt_item(path: Path, plan: dict[str, object] | None) -> dict[str, objec
     }
 
 
+def _manifest_uses_migration_profile(config: VaultConfig) -> bool:
+    manifest_path = default_stable_root(config) / "stable-layer-manifest.json"
+    if not manifest_path.is_file():
+        return False
+    try:
+        loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(loaded, dict) and loaded.get("profile") == "migration"
+
+
 def review_archive(
     config: VaultConfig, *, plan_path: Path | None = None,
     receipt_path: Path | None = None, expected_revision: str | None = None,
 ) -> dict[str, object]:
     """Inspect existing objects. This never builds a plan or calls an apply path."""
-    coverage = migration_plan_payload(config)
+    coverage = migration_plan_payload(
+        config,
+        include_live_sessions=_manifest_uses_migration_profile(config),
+    )
     items: list[dict[str, object]] = [{
         "id": "stable-coverage", "title": "Stable analytics coverage",
         "revision": payload_sha256(coverage),
