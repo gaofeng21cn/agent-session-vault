@@ -48,7 +48,7 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["query"],
         },
         "annotations": {
-            "readOnlyHint": True,
+            "readOnlyHint": False,
             "destructiveHint": False,
             "idempotentHint": True,
             "openWorldHint": False,
@@ -65,7 +65,7 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
         "annotations": {
-            "readOnlyHint": True,
+            "readOnlyHint": False,
             "destructiveHint": False,
             "idempotentHint": True,
             "openWorldHint": False,

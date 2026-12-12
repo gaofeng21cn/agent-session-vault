@@ -102,10 +102,7 @@ def archive_backend(config: VaultConfig) -> ResticArchiveBackend:
 
 
 def _write_json(path: Path, payload: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    ResticArchiveBackend._write_json_atomic(path, payload)
 
 
 def _snapshot_id(source_id: str) -> str:
@@ -373,91 +370,90 @@ def publish_snapshot(
     verify_staged: bool = False,
 ) -> list[PublishedSnapshot]:
     backend = archive_backend(config)
-    backend.ensure_writable()
-    backend.ensure_ready()
-    historical_contents, _ = _committed_history(backend)
+    with backend.exclusive_operation_lock("archive-publish"):
+        historical_contents, _ = _committed_history(backend)
 
-    prepared: list[tuple[ArchiveSnapshot, ArchiveManifest, Path, list[str], str | None]] = []
-    for source_dir in sorted(path for path in staging_root.iterdir() if path.is_dir() and not path.name.startswith("_")):
-        snapshot_path = source_dir / "snapshot.json"
-        manifest_path = source_dir / "manifest.json"
-        stage_path = source_dir / "stage.json"
-        if not snapshot_path.is_file() or not manifest_path.is_file():
-            continue
-        snapshot = _snapshot_from_payload(json.loads(snapshot_path.read_text(encoding="utf-8")))
-        if snapshot.status != "staged":
-            raise ValueError(f"cannot publish an unstable snapshot: {snapshot.snapshot_id}")
-        manifest = _manifest_from_payload(json.loads(manifest_path.read_text(encoding="utf-8")))
-        stage_meta = json.loads(stage_path.read_text(encoding="utf-8")) if stage_path.is_file() else {}
-        payload_root = Path(str(stage_meta.get("payload_root") or manifest.source.root_path))
-        members = [
-            record.member or _member_from_record(manifest.source, record)
-            for record in manifest.files
-        ]
-        parent_restic = stage_meta.get("parent_restic_snapshot_id")
-        if verify_staged:
-            _verify_staged_files(manifest, payload_root)
-        prepared.append(
-            (
-                snapshot,
-                manifest,
-                payload_root,
-                members,
-                str(parent_restic) if isinstance(parent_restic, str) and parent_restic else None,
+        prepared: list[tuple[ArchiveSnapshot, ArchiveManifest, Path, list[str], str | None]] = []
+        for source_dir in sorted(path for path in staging_root.iterdir() if path.is_dir() and not path.name.startswith("_")):
+            snapshot_path = source_dir / "snapshot.json"
+            manifest_path = source_dir / "manifest.json"
+            stage_path = source_dir / "stage.json"
+            if not snapshot_path.is_file() or not manifest_path.is_file():
+                continue
+            snapshot = _snapshot_from_payload(json.loads(snapshot_path.read_text(encoding="utf-8")))
+            if snapshot.status != "staged":
+                raise ValueError(f"cannot publish an unstable snapshot: {snapshot.snapshot_id}")
+            manifest = _manifest_from_payload(json.loads(manifest_path.read_text(encoding="utf-8")))
+            stage_meta = json.loads(stage_path.read_text(encoding="utf-8")) if stage_path.is_file() else {}
+            payload_root = Path(str(stage_meta.get("payload_root") or manifest.source.root_path))
+            members = [
+                record.member or _member_from_record(manifest.source, record)
+                for record in manifest.files
+            ]
+            parent_restic = stage_meta.get("parent_restic_snapshot_id")
+            if verify_staged:
+                _verify_staged_files(manifest, payload_root)
+            prepared.append(
+                (
+                    snapshot,
+                    manifest,
+                    payload_root,
+                    members,
+                    str(parent_restic) if isinstance(parent_restic, str) and parent_restic else None,
+                )
             )
+
+        result: list[PublishedSnapshot] = []
+        published_manifests: list[ArchiveManifest] = []
+        total_data_blobs = 0
+        total_tree_blobs = 0
+        total_data_added = 0
+        total_data_added_packed = 0
+
+        for snapshot, manifest, payload_root, members, parent_restic in prepared:
+            restic_snapshot_id: str | None = None
+            if members:
+                tags = (
+                    "vault:archive",
+                    f"client:{manifest.source.client}",
+                    f"machine:{snapshot.machine_id}",
+                    f"source:{manifest.source.source_id}",
+                    f"snapshot:{snapshot.snapshot_id}",
+                    f"cycle:{snapshot.cycle_id}",
+                )
+                summary = backend.backup_source(
+                    payload_root,
+                    members,
+                    hostname=snapshot.machine_id,
+                    tags=tags,
+                    parent=parent_restic,
+                )
+                restic_snapshot_id = summary.snapshot_id
+                total_data_blobs += summary.data_blobs
+                total_tree_blobs += summary.tree_blobs
+                total_data_added += summary.data_added
+                total_data_added_packed += summary.data_added_packed
+
+            if manifest.source.kind in {"antigravity_root", "openclaw_root"}:
+                # A cold staged member can still share its inode with the live file.
+                _verify_staged_files(manifest, payload_root)
+            bound_snapshot = replace(snapshot, restic_snapshot_id=restic_snapshot_id)
+            bound_manifest = replace(manifest, restic_snapshot_id=restic_snapshot_id)
+            published = backend.publish_snapshot(bound_snapshot, (bound_manifest,))
+            write_catalog_segment(backend, published)
+            result.append(published)
+            published_manifests.append(bound_manifest)
+
+        dedup = _compute_dedup_counters(
+            published_manifests,
+            historical_contents,
+            restic_data_blobs=total_data_blobs,
+            restic_tree_blobs=total_tree_blobs,
+            restic_data_added=total_data_added,
+            restic_data_added_packed=total_data_added_packed,
         )
-
-    result: list[PublishedSnapshot] = []
-    published_manifests: list[ArchiveManifest] = []
-    total_data_blobs = 0
-    total_tree_blobs = 0
-    total_data_added = 0
-    total_data_added_packed = 0
-
-    for snapshot, manifest, payload_root, members, parent_restic in prepared:
-        restic_snapshot_id: str | None = None
-        if members:
-            tags = (
-                "vault:archive",
-                f"client:{manifest.source.client}",
-                f"machine:{snapshot.machine_id}",
-                f"source:{manifest.source.source_id}",
-                f"snapshot:{snapshot.snapshot_id}",
-                f"cycle:{snapshot.cycle_id}",
-            )
-            summary = backend.backup_source(
-                payload_root,
-                members,
-                hostname=snapshot.machine_id,
-                tags=tags,
-                parent=parent_restic,
-            )
-            restic_snapshot_id = summary.snapshot_id
-            total_data_blobs += summary.data_blobs
-            total_tree_blobs += summary.tree_blobs
-            total_data_added += summary.data_added
-            total_data_added_packed += summary.data_added_packed
-
-        if manifest.source.kind in {"antigravity_root", "openclaw_root"}:
-            # A cold staged member can still share its inode with the live file.
-            _verify_staged_files(manifest, payload_root)
-        bound_snapshot = replace(snapshot, restic_snapshot_id=restic_snapshot_id)
-        bound_manifest = replace(manifest, restic_snapshot_id=restic_snapshot_id)
-        published = backend.publish_snapshot(bound_snapshot, (bound_manifest,))
-        write_catalog_segment(backend, published)
-        result.append(published)
-        published_manifests.append(bound_manifest)
-
-    dedup = _compute_dedup_counters(
-        published_manifests,
-        historical_contents,
-        restic_data_blobs=total_data_blobs,
-        restic_tree_blobs=total_tree_blobs,
-        restic_data_added=total_data_added,
-        restic_data_added_packed=total_data_added_packed,
-    )
-    _write_json(staging_root / "dedup.json", dedup)
-    return result
+        _write_json(staging_root / "dedup.json", dedup)
+        return result
 
 
 def verify_snapshot(
@@ -613,17 +609,8 @@ def archive_cycle(
                     staging_cleanup = "failed"
                 else:
                     staging_cleanup = "removed"
-            if status == "verified":
-                phase = "cycle_state_write"
-                _write_json(
-                    state_path,
-                    {
-                        "schema_version": "archive-cycle-state.v1",
-                        "machine_id": resolved_machine_id,
-                        "last_verified_at": utc_now(),
-                        "snapshot_ids": list(snapshot_ids),
-                    },
-                )
+            # SM-R3: Persist and verify the NAS receipt BEFORE advancing local archive-cycle-state.json
+            # so a failed NAS receipt write never strands local state without matching NAS evidence.
             phase = "cycle_receipt_write"
             recorded = receipt(
                 config,
@@ -640,6 +627,20 @@ def archive_cycle(
                     "dedup": dedup,
                 },
             )
+            recorded_path = config.archive.root / "receipts" / resolved_machine_id / f"{recorded.operation_id}.json"
+            if not recorded_path.is_file():
+                raise RuntimeError(f"NAS cycle receipt verification failed: {recorded_path}")
+            if status == "verified":
+                phase = "cycle_state_write"
+                _write_json(
+                    state_path,
+                    {
+                        "schema_version": "archive-cycle-state.v1",
+                        "machine_id": resolved_machine_id,
+                        "last_verified_at": utc_now(),
+                        "snapshot_ids": list(snapshot_ids),
+                    },
+                )
             return ArchiveCycleResult(
                 status,
                 resolved_machine_id,
@@ -649,7 +650,7 @@ def archive_cycle(
                 reason,
                 staging_cleanup,
                 str(built.staging_root),
-                receipt_path=str(config.archive.root / "receipts" / resolved_machine_id / f"{recorded.operation_id}.json"),
+                receipt_path=str(recorded_path),
                 dedup={k: int(v) for k, v in dedup.items() if isinstance(v, int)},
             )
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:

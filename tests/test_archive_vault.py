@@ -542,7 +542,8 @@ def test_compact_archive_prunes_only_orphaned_catalog_segments(tmp_path: Path) -
 
     applied = compact_archive(config, keep_last=1, dry_run=False, verify=False, machine_id="machine-1")
     current = {path.name for path in backend.iter_snapshot_dirs()}
-    assert applied["catalog_segments_pruned"] == 1
+    assert len(active - current) == 1
+    assert applied["catalog_segments_pruned"] == 2
     assert not orphan.exists()
     assert all(not (backend_dir / f"{snapshot_id}.json").exists() for snapshot_id in active - current)
     assert len(list(backend_dir.glob("*.json"))) == len(current)

@@ -50,9 +50,7 @@ def write_catalog_segment(backend: ResticArchiveBackend, published: PublishedSna
             if segment.read_text(encoding="utf-8") != serialized:
                 raise ValueError(f"catalog segment collision: {segment}")
         else:
-            temporary = segment.with_name(f".{segment.name}.{os.getpid()}.tmp")
-            temporary.write_text(serialized, encoding="utf-8")
-            temporary.replace(segment)
+            backend._write_json_atomic(segment, payload)
         paths.append(segment)
     return paths
 

@@ -393,14 +393,63 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if payload.get("status") in {"started", "session_verified", "no_launch_record"} or args.status else 2
 
     if args.command == "ops" and args.ops_command.startswith("cold-"):
+        from datetime import UTC, datetime
+        import os
+        from .archive_maintenance import read_json, write_json
         from .cold_archive import build_plan, cleanup, inventory, pack
+
+        stage_name = args.ops_command
+        run_dir = args.run_dir.expanduser()
+        launch_path = run_dir / f"{stage_name}.launch.json"
+        stdout_path = run_dir / f"{stage_name}.stdout.json"
+        exit_path = run_dir / f"{stage_name}.exit_code"
+        direct_cli_mode = not launch_path.exists()
+        if not direct_cli_mode and launch_path.is_file():
+            try:
+                prior_launch = read_json(launch_path)
+            except Exception:
+                prior_launch = {}
+            if prior_launch.get("mode") == "direct_cli":
+                direct_cli_mode = True
+
+        def _write_direct_exit(code: int) -> None:
+            tmp_exit = run_dir / f".{stage_name}.exit_code.{os.getpid()}.pending"
+            fd = os.open(str(tmp_exit), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, f"{code}\n".encode("ascii"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            tmp_exit.replace(exit_path)
+
         try:
+            if direct_cli_mode and run_dir.is_dir():
+                exit_path.unlink(missing_ok=True)
+                write_json(
+                    launch_path,
+                    {
+                        "mode": "direct_cli",
+                        "command": [sys.executable, "-m", "agent_session_vault.cli", *(argv if argv is not None else sys.argv[1:])],
+                        "created_at": datetime.now(UTC).isoformat(),
+                    },
+                    exclusive=False,
+                )
             functions = {"cold-inventory": inventory, "cold-pack": pack, "cold-cleanup": cleanup}
-            payload = (build_plan(config, args.run_dir, args.decisions) if args.ops_command == "cold-plan"
-                       else functions[args.ops_command](config, args.run_dir))
+            payload = (build_plan(config, run_dir, args.decisions) if stage_name == "cold-plan"
+                       else functions[stage_name](config, run_dir))
+            if direct_cli_mode and run_dir.is_dir():
+                write_json(stdout_path, payload, exclusive=False)
+                _write_direct_exit(0)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError) as exc:
-            _json_dump({"status": "failed", "stage": args.ops_command, "error": f"{type(exc).__name__}: {exc}",
-                        "run_dir": str(args.run_dir), "next": "retain sources/packages/Trash and reconcile evidence; do not retry deletion"})
+            err_payload = {"status": "failed", "stage": stage_name, "error": f"{type(exc).__name__}: {exc}",
+                           "run_dir": str(run_dir), "next": "retain sources/packages/Trash and reconcile evidence; do not retry deletion"}
+            if direct_cli_mode and run_dir.is_dir():
+                try:
+                    write_json(stdout_path, err_payload, exclusive=False)
+                    _write_direct_exit(2)
+                except OSError:
+                    pass
+            _json_dump(err_payload)
             return 2
         _json_dump(payload) if args.json else print(payload)
         return 0

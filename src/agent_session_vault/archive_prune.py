@@ -268,10 +268,7 @@ def _entry_from_payload(payload: object) -> PruneEntry:
 
 def write_prune_plan(plan: PrunePlan, path: Path) -> Path:
     target = path.expanduser()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    temporary.write_text(json.dumps(plan.to_payload(), indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-    temporary.replace(target)
+    ResticArchiveBackend._write_json_atomic(target, plan.to_payload())
     return target
 
 
@@ -665,67 +662,68 @@ def apply_prune_plan(
     *,
     preview_runner: Callable[[VaultConfig], dict[str, object]] = _tokscale_preview,
 ) -> dict[str, object]:
-    archive_backend(config).ensure_writable()
-    if plan.plan_digest != _plan_digest(plan):
-        raise ValueError("prune plan digest mismatch")
-    stable_root, imports_fingerprint = _stable_imports_fingerprint(config)
-    if str(stable_root) != plan.stable_root or imports_fingerprint != plan.imports_fingerprint:
-        raise ValueError("stable analytics coverage changed; generate a new prune plan")
-    snapshot_dirs = _verify_plan_snapshots(config, plan)
-    before_preview = preview_runner(config)
-    if not _preview_matches(plan.tokscale_preview, before_preview):
-        raise ValueError("Tokscale dry-run changed; generate a new prune plan")
-    for entry in plan.entries:
-        _verify_entry(entry)
-    brain_directories = _verify_antigravity_groups(config, plan, snapshot_dirs)
-    archive_backend(config).ensure_writable()
-    deleted: list[str] = []
-    deleted_bytes = 0
-    try:
+    backend = archive_backend(config)
+    with backend.exclusive_operation_lock("archive-prune"):
+        if plan.plan_digest != _plan_digest(plan):
+            raise ValueError("prune plan digest mismatch")
+        stable_root, imports_fingerprint = _stable_imports_fingerprint(config)
+        if str(stable_root) != plan.stable_root or imports_fingerprint != plan.imports_fingerprint:
+            raise ValueError("stable analytics coverage changed; generate a new prune plan")
+        snapshot_dirs = _verify_plan_snapshots(config, plan)
+        before_preview = preview_runner(config)
+        if not _preview_matches(plan.tokscale_preview, before_preview):
+            raise ValueError("Tokscale dry-run changed; generate a new prune plan")
         for entry in plan.entries:
-            Path(entry.source_path).unlink()
-            deleted.append(entry.source_path)
-            deleted_bytes += entry.bytes
-        for brain in sorted(brain_directories):
-            _remove_empty_brain_directories(brain)
-        after_preview = preview_runner(config)
-        if not _preview_matches(before_preview, after_preview):
-            raise ValueError("Tokscale parity failed after prune; restore the deleted sessions from the recorded snapshot")
-    except Exception as exc:
-        receipt(
+            _verify_entry(entry)
+        brain_directories = _verify_antigravity_groups(config, plan, snapshot_dirs)
+        backend.ensure_writable()
+        deleted: list[str] = []
+        deleted_bytes = 0
+        try:
+            for entry in plan.entries:
+                Path(entry.source_path).unlink()
+                deleted.append(entry.source_path)
+                deleted_bytes += entry.bytes
+            for brain in sorted(brain_directories):
+                _remove_empty_brain_directories(brain)
+            after_preview = preview_runner(config)
+            if not _preview_matches(before_preview, after_preview):
+                raise ValueError("Tokscale parity failed after prune; restore the deleted sessions from the recorded snapshot")
+        except Exception as exc:
+            receipt(
+                config,
+                "archive-prune",
+                "partial" if deleted else "failed",
+                machine_id=plan.machine_id,
+                details={
+                    "plan_id": plan.plan_id,
+                    "plan_digest": plan.plan_digest,
+                    "deleted_file_count": len(deleted),
+                    "deleted_bytes": deleted_bytes,
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            )
+            raise
+        item = receipt(
             config,
             "archive-prune",
-            "partial" if deleted else "failed",
+            "verified",
             machine_id=plan.machine_id,
             details={
                 "plan_id": plan.plan_id,
                 "plan_digest": plan.plan_digest,
                 "deleted_file_count": len(deleted),
                 "deleted_bytes": deleted_bytes,
-                "error": f"{type(exc).__name__}: {exc}",
+                "tokscale_preview": after_preview,
             },
         )
-        raise
-    item = receipt(
-        config,
-        "archive-prune",
-        "verified",
-        machine_id=plan.machine_id,
-        details={
+        return {
+            "status": "verified",
             "plan_id": plan.plan_id,
             "plan_digest": plan.plan_digest,
             "deleted_file_count": len(deleted),
             "deleted_bytes": deleted_bytes,
+            "deleted_gib": round(deleted_bytes / 1024 / 1024 / 1024, 3),
             "tokscale_preview": after_preview,
-        },
-    )
-    return {
-        "status": "verified",
-        "plan_id": plan.plan_id,
-        "plan_digest": plan.plan_digest,
-        "deleted_file_count": len(deleted),
-        "deleted_bytes": deleted_bytes,
-        "deleted_gib": round(deleted_bytes / 1024 / 1024 / 1024, 3),
-        "tokscale_preview": after_preview,
-        "receipt_path": str(archive_backend(config).root / "receipts" / plan.machine_id / f"{item.operation_id}.json"),
-    }
+            "receipt_path": str(backend.root / "receipts" / plan.machine_id / f"{item.operation_id}.json"),
+        }

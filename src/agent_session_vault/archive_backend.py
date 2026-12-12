@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -17,6 +20,7 @@ ARCHIVE_FORMAT = "agent-session-vault-restic-v2"
 LEGACY_ARCHIVE_FORMAT = "agent-session-vault-archive-v1"
 ROOT_MARKER_NAME = "root-marker.json"
 COMMIT_MARKER_NAME = "COMMITTED"
+COMPACT_TOMBSTONE_NAME = "COMPACTED.json"
 
 
 class ArchiveBackendError(RuntimeError):
@@ -70,6 +74,10 @@ class ResticArchiveBackend:
     def maintenance_path(self) -> Path:
         return self.root.with_name(f".{self.root.name}.maintenance.json")
 
+    @property
+    def operation_lock_path(self) -> Path:
+        return self.root / ".archive-operation.lock"
+
     def restic(self) -> ResticRepository:
         return ResticRepository(
             self.repo_path,
@@ -83,6 +91,25 @@ class ResticArchiveBackend:
             raise ArchiveBackendError(
                 f"archive maintenance in progress; reconcile its recorded runner: {self.maintenance_path}"
             )
+
+    @contextlib.contextmanager
+    def exclusive_operation_lock(self, operation: str, *, blocking: bool = True) -> Iterator[None]:
+        """Serialize mutating archive operations (publish, compact, prune-apply) against each other."""
+        self.ensure_writable()
+        self.ensure_ready()
+        with self.operation_lock_path.open("a+", encoding="utf-8") as lock_file:
+            flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(lock_file.fileno(), flags)
+            except BlockingIOError as exc:
+                raise ArchiveBackendError(
+                    f"archive operation lock is held by another runner ({operation}): {self.operation_lock_path}"
+                ) from exc
+            try:
+                self.ensure_writable()
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
     def detect_format(self) -> str | None:
         """Read-only format detection without touching or locking the archive root."""
@@ -258,9 +285,16 @@ class ResticArchiveBackend:
                 "restic_snapshot_id": committed_snapshot.restic_snapshot_id,
             }
             self._write_json_atomic(temporary_root / "checksums.json", checksums)
-            (temporary_root / COMMIT_MARKER_NAME).write_text(datetime.now(UTC).isoformat() + "\n", encoding="utf-8")
+            commit_marker = temporary_root / COMMIT_MARKER_NAME
+            commit_fd = os.open(str(commit_marker), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(commit_fd, (datetime.now(UTC).isoformat() + "\n").encode("utf-8"))
+                os.fsync(commit_fd)
+            finally:
+                os.close(commit_fd)
             snapshot_dir.parent.mkdir(parents=True, exist_ok=True)
             temporary_root.replace(snapshot_dir)
+            self._fsync_dir(snapshot_dir.parent)
         except Exception:
             shutil.rmtree(temporary_root, ignore_errors=True)
             raise
@@ -279,13 +313,42 @@ class ResticArchiveBackend:
             result.extend(
                 path
                 for path in sorted(machine_root.iterdir(), key=str)
-                if path.is_dir() and (path / COMMIT_MARKER_NAME).is_file()
+                if path.is_dir()
+                and (path / COMMIT_MARKER_NAME).is_file()
+                and not (path / COMPACT_TOMBSTONE_NAME).exists()
             )
         return result
 
     def iter_snapshot_dirs(self, machine_id: str | None = None) -> list[Path]:
         self.ensure_ready()
         return self._iter_committed_snapshot_dirs(machine_id)
+
+    def reconcile_compacted_snapshots(self) -> list[str]:
+        """Transition committed Vault snapshots whose bound Restic snapshot was forgotten to COMPACTED."""
+        self.ensure_writable()
+        self.ensure_ready()
+        surviving_restic_ids = {item.id for item in self.restic().snapshots()}
+        compacted_ids: list[str] = []
+        compacted_at = datetime.now(UTC).isoformat()
+        for snapshot_dir in self._iter_committed_snapshot_dirs():
+            published = self.load_snapshot(snapshot_dir)
+            restic_id = published.snapshot.restic_snapshot_id
+            if not restic_id or restic_id in surviving_restic_ids:
+                continue
+            self._write_json_atomic(
+                snapshot_dir / COMPACT_TOMBSTONE_NAME,
+                {
+                    "status": "compacted",
+                    "snapshot_id": published.snapshot.snapshot_id,
+                    "machine_id": published.snapshot.machine_id,
+                    "restic_snapshot_id": restic_id,
+                    "compacted_at": compacted_at,
+                },
+            )
+            (snapshot_dir / COMMIT_MARKER_NAME).unlink(missing_ok=True)
+            self._fsync_dir(snapshot_dir)
+            compacted_ids.append(published.snapshot.snapshot_id)
+        return compacted_ids
 
     def load_snapshot(self, snapshot_dir: Path) -> PublishedSnapshot:
         if not (snapshot_dir / COMMIT_MARKER_NAME).is_file():
@@ -463,11 +526,31 @@ class ResticArchiveBackend:
         return value
 
     @staticmethod
+    def _fsync_dir(directory: Path) -> None:
+        try:
+            dir_fd = os.open(str(directory), os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(dir_fd)
+
+    @staticmethod
     def _write_json_atomic(path: Path, payload: object) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+        temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        encoded = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         temporary.replace(path)
+        ResticArchiveBackend._fsync_dir(path.parent)
 
 
 def _member_from_record(source: ArchiveSource, record: ArchiveFileRecord) -> str:

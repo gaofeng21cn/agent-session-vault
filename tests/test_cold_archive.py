@@ -216,3 +216,49 @@ def test_missing_inventory_exit_code_blocks_plan(cold_environment):
     cold.inventory(config, run_dir, now=now)
     with pytest.raises(ValueError, match="real exit code"):
         cold.build_plan(config, run_dir, run_dir / "decisions.json")
+
+
+def test_direct_cli_cold_pipeline_persists_stage_records_and_recovers_nas_evidence(cold_environment, monkeypatch):
+    from agent_session_vault.cli import main
+
+    config, run_dir, _, batch, now = cold_environment
+    orig_inventory = cold.inventory
+    monkeypatch.setattr(cold, "inventory", lambda cfg, rd, *, now=now: orig_inventory(cfg, rd, now=now))
+
+    assert main(["--config", str(config.config_path), "ops", "cold-inventory", "--run-dir", str(run_dir), "--json"]) == 0
+    assert (run_dir / "cold-inventory.exit_code").read_text().strip() == "0"
+    inv_stdout = maintenance.read_json(run_dir / "cold-inventory.stdout.json")
+
+    decisions = run_dir / "decisions.json"
+    maintenance.write_json(
+        decisions,
+        {
+            "schema_version": "codex-cold-decisions.v1",
+            "run_id": run_dir.name,
+            "inventory_sha256": inv_stdout["inventory_sha256"],
+            "archive": [
+                {
+                    "source": str(batch),
+                    "completion": "completed independent run",
+                    "reference_review": "no active references",
+                    "evidence_paths": [str(batch / "receipt.json")],
+                }
+            ],
+        },
+        exclusive=False,
+    )
+    assert main([
+        "--config", str(config.config_path),
+        "ops", "cold-plan",
+        "--run-dir", str(run_dir),
+        "--decisions", str(decisions),
+        "--json",
+    ]) == 0
+    assert main(["--config", str(config.config_path), "ops", "cold-pack", "--run-dir", str(run_dir), "--json"]) == 0
+    assert main(["--config", str(config.config_path), "ops", "cold-cleanup", "--run-dir", str(run_dir), "--json"]) == 0
+
+    # Simulate partial NAS evidence drop after local cleanup finished: re-running cold-cleanup heals NAS evidence idempotently
+    _, evidence = cold._destinations(config, run_dir)
+    (evidence / "cold-cleanup.receipt.json").unlink()
+    assert main(["--config", str(config.config_path), "ops", "cold-cleanup", "--run-dir", str(run_dir), "--json"]) == 0
+    assert (evidence / "cold-cleanup.receipt.json").is_file()

@@ -168,3 +168,61 @@ def test_content_status_cli_reports_restic_dedup_stats(tmp_path: Path, capsys) -
     assert payload["restic_snapshot_count"] == 1
     assert payload["unique_content_files"] == 1
     assert payload["restic_raw_data"]["total_size"] > 0
+
+
+def test_compact_archive_tombstones_forgotten_vault_snapshots_and_prunes_catalog(tmp_path: Path) -> None:
+    from agent_session_vault.archive_backend import COMPACT_TOMBSTONE_NAME
+    from agent_session_vault.archive_catalog import query_catalog
+
+    _, config, source = _setup(tmp_path)
+    _write_session(source / "archived_sessions" / "a.jsonl", "s-a", "alpha")
+    init_backend(config)
+    first = archive_cycle(config, machine_id="machine-1", due_only=False)
+    assert first.status == "verified"
+
+    (source / "archived_sessions" / "a.jsonl").unlink()
+    _write_session(source / "archived_sessions" / "b.jsonl", "s-b", "beta")
+    second = archive_cycle(config, machine_id="machine-1", due_only=False)
+    assert second.status == "verified"
+
+    applied = compact_archive(config, keep_last=1, dry_run=False, verify=True, machine_id="machine-1")
+    assert applied["vault_snapshots_compacted"] == [first.snapshot_ids[0]]
+    assert applied["catalog_segments_pruned"] == 1
+
+    backend = archive_backend(config)
+    committed_names = [p.name for p in backend.iter_snapshot_dirs()]
+    assert committed_names == [second.snapshot_ids[0]]
+    first_dir = backend.root / "snapshots" / "machine-1" / first.snapshot_ids[0]
+    assert (first_dir / COMPACT_TOMBSTONE_NAME).is_file()
+    assert not (first_dir / "COMMITTED").exists()
+    assert [e.session_id for e in query_catalog(config, client="all")] == ["s-b"]
+    status = backend.content_status()
+    assert status["vault_snapshot_count"] == status["restic_snapshot_count"] == 1
+
+
+def test_exclusive_operation_lock_and_receipt_before_local_watermark(tmp_path: Path, monkeypatch) -> None:
+    import agent_session_vault.archive_ops as ops_mod
+    from agent_session_vault.archive_backend import ArchiveBackendError
+    from agent_session_vault.opl_paths import resolve_active_config_dir
+
+    _, config, source = _setup(tmp_path)
+    _write_session(source / "archived_sessions" / "a.jsonl", "s-a", "alpha")
+    init_backend(config)
+    backend = archive_backend(config)
+
+    # Non-blocking lock fails closed while another archive operation holds the exclusive lock
+    with backend.exclusive_operation_lock("archive-compact"):
+        with pytest.raises(ArchiveBackendError, match="archive operation lock is held"):
+            with backend.exclusive_operation_lock("archive-prune", blocking=False):
+                pass
+
+    # If NAS receipt persistence fails, local archive-cycle-state.json MUST NOT advance
+    def broken_receipt(*_args, **_kwargs):
+        raise OSError("simulated NAS disconnect during receipt write")
+
+    monkeypatch.setattr(ops_mod, "receipt", broken_receipt)
+    res = archive_cycle(config, machine_id="machine-1", due_only=False)
+    assert res.status == "failed"
+    assert res.reason == "cycle_receipt_write_failed"
+    state_path = resolve_active_config_dir(config.paths.home.expanduser()) / "archive-cycle-state.json"
+    assert not state_path.exists()

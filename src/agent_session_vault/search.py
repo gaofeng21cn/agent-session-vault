@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import gzip
 import json
 from pathlib import Path
@@ -14,6 +16,10 @@ from .config import VaultConfig
 
 
 SESSION_EXTENSIONS = (".jsonl", ".jsonl.gz", ".jsonl.zst", ".json")
+
+
+class SearchIndexDecompressionError(RuntimeError):
+    """Raised when a compressed session archive fails decompression and must not poison the FTS watermark."""
 
 
 def default_search_db_path(config: VaultConfig) -> Path:
@@ -46,26 +52,46 @@ def _infer_client_and_machine(file_path: Path, root_label: str, root_path: Path)
 def _iter_lines(file_path: Path) -> Iterator[str]:
     name = file_path.name.lower()
     if name.endswith(".jsonl.gz"):
-        with gzip.open(file_path, "rt", encoding="utf-8", errors="replace") as fh:
-            yield from fh
+        try:
+            with gzip.open(file_path, "rt", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    yield line
+        except (gzip.BadGzipFile, EOFError, OSError) as exc:
+            raise SearchIndexDecompressionError(f"gzip decode failed for {file_path}: {exc}") from exc
         return
     if name.endswith(".jsonl.zst"):
+        std_zstd = None
         try:
-            from compression import zstd as std_zstd  # type: ignore[import-not-found]
-            raw = std_zstd.decompress(file_path.read_bytes())
+            from compression import zstd as _std_zstd  # type: ignore[import-not-found]
+            std_zstd = _std_zstd
+        except ImportError:
+            std_zstd = None
+
+        if std_zstd is not None:
+            try:
+                raw = std_zstd.decompress(file_path.read_bytes())
+            except Exception as exc:
+                raise SearchIndexDecompressionError(f"zstd decode failed for {file_path}: {exc}") from exc
             yield from raw.decode("utf-8", errors="replace").splitlines()
             return
-        except Exception:
+
+        try:
             proc = subprocess.run(
-                ["zstd", "-dc", str(file_path)],
+                ["zstd", "-dc", "--", str(file_path)],
                 capture_output=True,
                 text=True,
                 timeout=30,
                 check=False,
             )
-            if proc.returncode == 0:
-                yield from proc.stdout.splitlines()
-            return
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            raise SearchIndexDecompressionError(f"zstd invocation failed for {file_path}: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or "").strip()
+            raise SearchIndexDecompressionError(
+                f"zstd exited {proc.returncode} for {file_path}" + (f": {detail}" if detail else "")
+            )
+        yield from proc.stdout.splitlines()
+        return
     with file_path.open("r", encoding="utf-8", errors="replace") as fh:
         yield from fh
 
@@ -166,9 +192,11 @@ def _candidate_roots(config: VaultConfig, extra_roots: list[Path] | None = None)
 
 
 def _init_schema(conn: sqlite3.Connection) -> None:
-    conn.executescript(
+    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute(
         """
-        PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS indexed_files (
             file_path TEXT PRIMARY KEY,
             mtime_ns INTEGER NOT NULL,
@@ -177,7 +205,11 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             machine_id TEXT NOT NULL,
             session_id TEXT NOT NULL,
             chunk_count INTEGER NOT NULL
-        );
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE VIRTUAL TABLE IF NOT EXISTS session_chunks_fts USING fts5(
             file_path UNINDEXED,
             session_id,
@@ -187,9 +219,26 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             role UNINDEXED,
             content,
             tokenize='unicode61'
-        );
+        )
         """
     )
+
+
+@contextlib.contextmanager
+def _search_index_lock(target_db: Path, *, blocking: bool = True) -> Iterator[bool]:
+    lock_path = target_db.with_name(f".{target_db.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock_file.fileno(), flags)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def refresh_search_index(
@@ -198,90 +247,146 @@ def refresh_search_index(
     db_path: Path | None = None,
     roots: list[Path] | None = None,
     force_rebuild: bool = False,
+    blocking: bool = True,
 ) -> dict[str, Any]:
     target_db = (db_path or default_search_db_path(config)).expanduser()
     target_db.parent.mkdir(parents=True, exist_ok=True)
 
-    conn = sqlite3.connect(target_db)
-    try:
-        _init_schema(conn)
-        if force_rebuild:
-            conn.execute("DELETE FROM indexed_files")
-            conn.execute("DELETE FROM session_chunks_fts")
-            conn.commit()
+    with _search_index_lock(target_db, blocking=blocking) as acquired:
+        if not acquired:
+            return {
+                "db_path": str(target_db),
+                "busy": True,
+                "indexed_files": 0,
+                "skipped_files": 0,
+                "removed_files": 0,
+                "failed_files": 0,
+                "indexed_chunks": 0,
+                "total_files": 0,
+                "total_chunks": 0,
+            }
 
-        existing = {
-            row[0]: (int(row[1]), int(row[2]))
-            for row in conn.execute("SELECT file_path, mtime_ns, size_bytes FROM indexed_files").fetchall()
-        }
-        seen_paths: set[str] = set()
-        indexed_files = 0
-        skipped_files = 0
-        indexed_chunks = 0
-
-        for label, root in _candidate_roots(config, extra_roots=roots):
-            files = [root] if root.is_file() else sorted(root.rglob("*"))
-            for fp in files:
-                if not fp.is_file() or fp.name.startswith("."):
-                    continue
-                lower_name = fp.name.lower()
-                if not any(lower_name.endswith(ext) for ext in SESSION_EXTENSIONS):
-                    continue
-                if lower_name in ("state.json", "manifest.json", "config.json", "package.json"):
-                    continue
-                key = str(fp.resolve(strict=False))
-                if key in seen_paths:
-                    continue
-                seen_paths.add(key)
+        conn = sqlite3.connect(target_db, timeout=10.0, isolation_level=None)
+        try:
+            _init_schema(conn)
+            if force_rebuild:
+                conn.execute("BEGIN IMMEDIATE")
                 try:
-                    st = fp.stat()
-                except OSError:
-                    continue
-                if existing.get(key) == (st.st_mtime_ns, st.st_size):
-                    skipped_files += 1
-                    continue
+                    conn.execute("DELETE FROM indexed_files")
+                    conn.execute("DELETE FROM session_chunks_fts")
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
 
-                client, machine_id = _infer_client_and_machine(fp, label, root if root.is_dir() else root.parent)
-                session_id, last_ts, chunks = _extract_chunks_from_file(fp)
-                conn.execute("DELETE FROM session_chunks_fts WHERE file_path = ?", (key,))
-                conn.execute("DELETE FROM indexed_files WHERE file_path = ?", (key,))
-                if chunks:
-                    conn.executemany(
-                        """
-                        INSERT INTO session_chunks_fts (file_path, session_id, client, machine_id, timestamp, role, content)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        [(key, session_id, client, machine_id, last_ts, role, content) for role, content in chunks],
+            existing = {
+                row[0]: (int(row[1]), int(row[2]))
+                for row in conn.execute("SELECT file_path, mtime_ns, size_bytes FROM indexed_files").fetchall()
+            }
+            seen_paths: set[str] = set()
+            skipped_files = 0
+            failed_files = 0
+            staged_updates: list[tuple[str, int, int, str, str, str, str, list[tuple[str, str]]]] = []
+
+            # Phase 1: Parse and validate file stability OUTSIDE SQLite write lock
+            for label, root in _candidate_roots(config, extra_roots=roots):
+                files = [root] if root.is_file() else sorted(root.rglob("*"))
+                for fp in files:
+                    if not fp.is_file() or fp.name.startswith("."):
+                        continue
+                    lower_name = fp.name.lower()
+                    if not any(lower_name.endswith(ext) for ext in SESSION_EXTENSIONS):
+                        continue
+                    if lower_name in ("state.json", "manifest.json", "config.json", "package.json"):
+                        continue
+                    key = str(fp.resolve(strict=False))
+                    if key in seen_paths:
+                        continue
+                    seen_paths.add(key)
+                    try:
+                        st = fp.stat()
+                    except OSError:
+                        continue
+                    if existing.get(key) == (st.st_mtime_ns, st.st_size):
+                        skipped_files += 1
+                        continue
+
+                    client, machine_id = _infer_client_and_machine(fp, label, root if root.is_dir() else root.parent)
+                    stable_read = False
+                    session_id = ""
+                    last_ts = ""
+                    chunks: list[tuple[str, str]] = []
+                    final_mtime_ns = st.st_mtime_ns
+                    final_size = st.st_size
+
+                    for _attempt in range(2):
+                        try:
+                            pre_st = fp.stat()
+                            pre_sig = (pre_st.st_mtime_ns, pre_st.st_size, pre_st.st_ino)
+                            session_id, last_ts, chunks = _extract_chunks_from_file(fp)
+                            post_st = fp.stat()
+                            post_sig = (post_st.st_mtime_ns, post_st.st_size, post_st.st_ino)
+                        except (SearchIndexDecompressionError, OSError):
+                            failed_files += 1
+                            stable_read = False
+                            break
+                        if pre_sig == post_sig:
+                            final_mtime_ns, final_size = post_st.st_mtime_ns, post_st.st_size
+                            stable_read = True
+                            break
+
+                    if not stable_read:
+                        continue
+
+                    staged_updates.append(
+                        (key, final_mtime_ns, final_size, client, machine_id, session_id, last_ts, chunks)
                     )
-                conn.execute(
-                    """
-                    INSERT INTO indexed_files (file_path, mtime_ns, size_bytes, client, machine_id, session_id, chunk_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (key, st.st_mtime_ns, st.st_size, client, machine_id, session_id, len(chunks)),
-                )
-                indexed_files += 1
-                indexed_chunks += len(chunks)
 
-        # Prune deleted files when running against default config roots
-        removed_files = 0
-        if roots is None:
-            stale = set(existing) - seen_paths
-            for key in stale:
-                conn.execute("DELETE FROM session_chunks_fts WHERE file_path = ?", (key,))
-                conn.execute("DELETE FROM indexed_files WHERE file_path = ?", (key,))
-                removed_files += 1
+            stale_keys = sorted(set(existing) - seen_paths) if roots is None else []
+            indexed_files = len(staged_updates)
+            removed_files = len(stale_keys)
+            indexed_chunks = sum(len(item[7]) for item in staged_updates)
 
-        conn.commit()
-        total_row = conn.execute("SELECT COUNT(*), COALESCE(SUM(chunk_count), 0) FROM indexed_files").fetchone()
-    finally:
-        conn.close()
+            # Phase 2: Commit batch updates atomically inside BEGIN IMMEDIATE
+            if staged_updates or stale_keys:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for key, mtime_ns, size_bytes, client, machine_id, session_id, last_ts, chunks in staged_updates:
+                        conn.execute("DELETE FROM session_chunks_fts WHERE file_path = ?", (key,))
+                        conn.execute("DELETE FROM indexed_files WHERE file_path = ?", (key,))
+                        if chunks:
+                            conn.executemany(
+                                """
+                                INSERT INTO session_chunks_fts (file_path, session_id, client, machine_id, timestamp, role, content)
+                                VALUES (?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                [(key, session_id, client, machine_id, last_ts, role, content) for role, content in chunks],
+                            )
+                        conn.execute(
+                            """
+                            INSERT INTO indexed_files (file_path, mtime_ns, size_bytes, client, machine_id, session_id, chunk_count)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (key, mtime_ns, size_bytes, client, machine_id, session_id, len(chunks)),
+                        )
+                    for key in stale_keys:
+                        conn.execute("DELETE FROM session_chunks_fts WHERE file_path = ?", (key,))
+                        conn.execute("DELETE FROM indexed_files WHERE file_path = ?", (key,))
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+
+            total_row = conn.execute("SELECT COUNT(*), COALESCE(SUM(chunk_count), 0) FROM indexed_files").fetchone()
+        finally:
+            conn.close()
 
     return {
         "db_path": str(target_db),
         "indexed_files": indexed_files,
         "skipped_files": skipped_files,
         "removed_files": removed_files,
+        "failed_files": failed_files,
         "indexed_chunks": indexed_chunks,
         "total_files": int(total_row[0] or 0) if total_row else 0,
         "total_chunks": int(total_row[1] or 0) if total_row else 0,
@@ -309,8 +414,10 @@ def search_sessions(
 ) -> dict[str, Any]:
     target_db = (db_path or default_search_db_path(config)).expanduser()
     index_stats = None
-    if reindex or not target_db.is_file():
-        index_stats = refresh_search_index(config, db_path=target_db, roots=roots)
+    if not target_db.is_file():
+        index_stats = refresh_search_index(config, db_path=target_db, roots=roots, blocking=True)
+    elif reindex:
+        index_stats = refresh_search_index(config, db_path=target_db, roots=roots, blocking=False)
 
     fts_expr = _sanitize_fts_query(query)
     capped_limit = max(1, min(100, int(limit)))
@@ -326,8 +433,9 @@ def search_sessions(
     params.append(capped_limit)
 
     where_sql = " AND ".join(clauses)
-    conn = sqlite3.connect(f"file:{target_db.as_posix()}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"file:{target_db.as_posix()}?mode=ro", uri=True, timeout=10.0)
     try:
+        conn.execute("PRAGMA busy_timeout=10000;")
         rows = conn.execute(
             f"""
             SELECT

@@ -111,3 +111,30 @@ def test_mcp_server_exposes_readonly_search_and_status_tools(tmp_path: Path) -> 
     assert call_resp["result"]["isError"] is False
     assert call_resp["result"]["structuredContent"]["count"] == 1
     assert call_resp["result"]["structuredContent"]["hits"][0]["session_id"] == "sess-mcp"
+
+
+def test_corrupt_zstd_never_poisons_fts_watermark_and_indexes_once_repaired(tmp_path: Path) -> None:
+    import subprocess
+
+    cfg_path = _write_test_config(tmp_path)
+    cfg = load_config(cfg_path)
+    corrupt_zst = cfg.paths.projection_home / ".codex" / "sess-zst.jsonl.zst"
+    corrupt_zst.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_zst.write_bytes(b"not-valid-zstd-frame")
+
+    first = refresh_search_index(cfg)
+    assert first["indexed_files"] == 0
+    assert first["failed_files"] == 1
+    assert first["total_files"] == 0
+
+    # Replace with valid zstd frame -> indexed immediately because corrupt attempt was never watermarked
+    raw_jsonl = (json.dumps({"session_id": "sess-zst", "content": "atomic TLA+ model checking verified"}) + "\n").encode("utf-8")
+    compressed = subprocess.run(["zstd", "-cq"], input=raw_jsonl, capture_output=True, check=True).stdout
+    corrupt_zst.write_bytes(compressed)
+
+    second = refresh_search_index(cfg)
+    assert second["indexed_files"] == 1
+    assert second["failed_files"] == 0
+    hits = search_sessions(cfg, "TLA+ model checking", reindex=False)
+    assert hits["count"] == 1
+    assert hits["hits"][0]["session_id"] == "sess-zst"

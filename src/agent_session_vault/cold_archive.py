@@ -151,7 +151,7 @@ def _protected_versions(config: VaultConfig) -> set[str] | None:
 def inventory(config: VaultConfig, run_dir: Path, *, now: datetime | None = None) -> dict:
     session_gate(config, run_dir)
     preflight(config)
-    write_json(run_dir / "cold-inventory.intent.json", {"started_at": datetime.now(UTC).isoformat()})
+    write_json(run_dir / "cold-inventory.intent.json", {"started_at": datetime.now(UTC).isoformat()}, exclusive=False)
     root = config.paths.home / ".codex"
     now = now or datetime.now(UTC)
     cutoff = now - timedelta(days=30)
@@ -189,7 +189,7 @@ def inventory(config: VaultConfig, run_dir: Path, *, now: datetime | None = None
     result = {"schema_version": "codex-cold-inventory.v1", "status": "measured", "run_id": run_dir.name,
               "root": str(root), "measured_at": now.isoformat(), "cutoff": cutoff.isoformat(), "units": rows,
               "categories": categories}
-    write_json(run_dir / "cold-inventory.json", result)
+    write_json(run_dir / "cold-inventory.json", result, exclusive=False)
     return {"status": "measured", "inventory_path": str(run_dir / "cold-inventory.json"),
             "inventory_sha256": sha256_file(run_dir / "cold-inventory.json"), "units": len(rows),
             "cold_for_review": sum(row["status"] == "cold_for_review" for row in rows), "cutoff": cutoff.isoformat(),
@@ -288,7 +288,7 @@ def build_plan(config: VaultConfig, run_dir: Path, decisions_path: Path) -> dict
     session_gate(config, run_dir)
     measured_stage = require_stage(run_dir, "cold-inventory", "measured")
     preflight(config)
-    write_json(run_dir / "cold-plan.intent.json", {"decisions_path": str(decisions_path)})
+    write_json(run_dir / "cold-plan.intent.json", {"decisions_path": str(decisions_path)}, exclusive=False)
     no_links(decisions_path)
     if decisions_path.parent != run_dir:
         raise ValueError("decisions must be stored in this persistent run directory")
@@ -355,7 +355,7 @@ def build_plan(config: VaultConfig, run_dir: Path, decisions_path: Path) -> dict
             "units": selected, "retained": retained,
             "file_count": sum(unit["file_count"] for unit in selected),
             "logical_bytes": sum(unit["logical_bytes"] for unit in selected)}
-    write_json(run_dir / "cold-plan.json", plan)
+    write_json(run_dir / "cold-plan.json", plan, exclusive=False)
     return {"status": "planned", "plan_path": str(run_dir / "cold-plan.json"),
             "plan_sha256": sha256_file(run_dir / "cold-plan.json"), "units": len(selected),
             "file_count": plan["file_count"], "logical_bytes": plan["logical_bytes"], "retained": len(retained)}
@@ -461,15 +461,51 @@ def _destinations(config: VaultConfig, run_dir: Path) -> tuple[Path, Path]:
     return auxiliary, evidence
 
 
+def _copy_evidence_atomic(source: Path, destination: Path) -> None:
+    payload = source.read_bytes()
+    expected_sha = sha256_file(source)
+    if destination.is_file() and not destination.is_symlink() and sha256_file(destination) == expected_sha:
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{os.getpid()}.pending")
+    fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    temporary.replace(destination)
+    if sha256_file(destination) != expected_sha:
+        raise ValueError(f"NAS evidence readback differs: {destination}")
+
+
 def pack(config: VaultConfig, run_dir: Path) -> dict:
     plan = _plan(config, run_dir)
+    plan_sha = sha256_file(run_dir / "cold-plan.json")
     preflight(config)
-    write_json(run_dir / "cold-pack.intent.json", {"plan_sha256": sha256_file(run_dir / "cold-plan.json")})
-    verify_sources(config, plan)
     auxiliary, evidence = _destinations(config, run_dir)
-    evidence.mkdir(parents=True, exist_ok=False)
+    local_receipt_path = run_dir / "cold-pack.receipt.json"
+    if local_receipt_path.is_file():
+        existing_receipt = read_json(local_receipt_path)
+        if (
+            existing_receipt.get("status") == "verified"
+            and existing_receipt.get("run_id") == run_dir.name
+            and existing_receipt.get("plan_sha256") == plan_sha
+            and all(
+                Path(pkg["path"]).is_file() and sha256_file(Path(pkg["path"])) == pkg["sha256"]
+                for pkg in existing_receipt.get("packages", [])
+            )
+        ):
+            evidence.mkdir(parents=True, exist_ok=True)
+            for name in ("cold-inventory.json", "cold-plan.json", "cold-pack.receipt.json"):
+                _copy_evidence_atomic(run_dir / name, evidence / name)
+            return existing_receipt
+
+    write_json(run_dir / "cold-pack.intent.json", {"plan_sha256": plan_sha}, exclusive=False)
+    verify_sources(config, plan)
+    evidence.mkdir(parents=True, exist_ok=True)
     if plan["units"]:
-        auxiliary.mkdir(parents=True, exist_ok=False)
+        auxiliary.mkdir(parents=True, exist_ok=True)
     packages = []
     root = config.paths.home / ".codex"
     for category in sorted({unit["category"] for unit in plan["units"]}):
@@ -478,12 +514,16 @@ def pack(config: VaultConfig, run_dir: Path) -> dict:
         name = "cold-" + category.replace("/", "-").replace(".", "") + ".tar.zst"
         final = auxiliary / name
         temporary = auxiliary / (name + ".part")
+        temporary.unlink(missing_ok=True)
         paths = sorted({file["member"] for unit in units for file in unit["files"]}
                        | {row["member"] for unit in units for row in unit["directories"]})
         list_path = run_dir / (name + ".files.nul")
+        list_path.unlink(missing_ok=True)
         with list_path.open("xb") as output:
             for member in paths:
                 output.write(member.encode("utf-8", errors="surrogateescape") + b"\0")
+            output.flush()
+            os.fsync(output.fileno())
         # Reserve our own partial file exclusively, then write directly by name.
         # macOS bsdtar pads compressed stdout to a TAR block boundary; zstd
         # correctly rejects those trailing bytes. Named-file output avoids it.
@@ -494,29 +534,28 @@ def pack(config: VaultConfig, run_dir: Path) -> dict:
         expected, sample = inspect_package(temporary, units)
         destination = run_dir / "restore-probe" / category / sample
         no_links(destination)
-        if destination.exists():
-            raise ValueError("restore probe destination already exists")
+        destination.unlink(missing_ok=True)
         if restore_bundle_member(temporary, sample, destination) != expected[sample] or _hash(destination) != expected[sample][1]:
             raise ValueError("real staging restore sample differs from manifest")
         verify_sources(config, {**plan, "units": units})
         digest = sha256_file(temporary)
         if final.exists():
-            raise ValueError("immutable archive already exists")
-        temporary.rename(final)
+            if sha256_file(final) != digest:
+                raise ValueError("immutable archive already exists with different digest")
+            temporary.unlink(missing_ok=True)
+        else:
+            temporary.rename(final)
         packages.append({"category": category, "path": str(final), "sha256": digest,
                          "compressed_bytes": final.stat().st_size, "file_count": len(expected),
                          "logical_bytes": sum(size for size, _ in expected.values()),
                          "restore_sample": {"member": sample, "path": str(destination), "sha256": expected[sample][1]}})
-    receipt = {"status": "verified", "run_id": run_dir.name, "plan_sha256": sha256_file(run_dir / "cold-plan.json"),
+    receipt = {"status": "verified", "run_id": run_dir.name, "plan_sha256": plan_sha,
                "packages": packages, "file_count": plan["file_count"], "logical_bytes": plan["logical_bytes"],
                "restore_root": str(auxiliary), "evidence_root": str(evidence)}
-    write_json(run_dir / "cold-pack.receipt.json", receipt)
+    write_json(local_receipt_path, receipt, exclusive=False)
     preflight(config)
     for name in ("cold-inventory.json", "cold-plan.json", "cold-pack.receipt.json"):
-        with (evidence / name).open("xb") as output:
-            output.write((run_dir / name).read_bytes())
-        if sha256_file(evidence / name) != sha256_file(run_dir / name):
-            raise ValueError("NAS manifest readback differs")
+        _copy_evidence_atomic(run_dir / name, evidence / name)
     return receipt
 
 
@@ -600,14 +639,30 @@ def purge_exact(trash: Path, expected: dict, directories: set[str], journal) -> 
 def cleanup(config: VaultConfig, run_dir: Path) -> dict:
     from .archive_maintenance import require_stage
     plan = _plan(config, run_dir)
+    plan_sha = sha256_file(run_dir / "cold-plan.json")
     packed = require_stage(run_dir, "cold-pack", "verified")
     if packed != read_json(run_dir / "cold-pack.receipt.json") or packed.get("run_id") != run_dir.name:
         raise ValueError("pack receipt differs from this run's terminal stdout")
-    if packed.get("plan_sha256") != sha256_file(run_dir / "cold-plan.json"):
+    if packed.get("plan_sha256") != plan_sha:
         raise ValueError("packed bytes belong to a different plan")
     preflight(config)
-    verify_sources(config, plan)
     auxiliary, evidence = _destinations(config, run_dir)
+    local_cleanup_receipt = run_dir / "cold-cleanup.receipt.json"
+    if local_cleanup_receipt.is_file():
+        existing_cleanup = read_json(local_cleanup_receipt)
+        if (
+            existing_cleanup.get("run_id") == run_dir.name
+            and existing_cleanup.get("plan_sha256") == plan_sha
+            and existing_cleanup.get("status") in {"purged", "no_candidates"}
+        ):
+            evidence.mkdir(parents=True, exist_ok=True)
+            for name in ("cold-cleanup.intent.json", "cold-cleanup.receipt.json", "cold-moves.jsonl", "cold-purge.jsonl"):
+                source = run_dir / name
+                if source.exists():
+                    _copy_evidence_atomic(source, evidence / name)
+            return existing_cleanup
+
+    verify_sources(config, plan)
     expected = {file["member"]: (file["bytes"], file["sha256"]) for unit in plan["units"] for file in unit["files"]}
     for package in packed["packages"]:
         path = Path(package["path"])
@@ -622,9 +677,9 @@ def cleanup(config: VaultConfig, run_dir: Path) -> dict:
     no_links(trash)
     before = metrics(root)
     intent = {"status": "verified_for_trash_move", "run_id": run_dir.name, "trash": str(trash),
-              "plan_sha256": sha256_file(run_dir / "cold-plan.json"), "before": before}
+              "plan_sha256": plan_sha, "before": before}
     preflight(config)
-    write_json(run_dir / "cold-cleanup.intent.json", intent)
+    write_json(run_dir / "cold-cleanup.intent.json", intent, exclusive=False)
     if expected:
         trash.parent.mkdir(mode=0o700, exist_ok=True)
         if trash.parent.stat().st_dev != root.stat().st_dev:
@@ -651,6 +706,7 @@ def cleanup(config: VaultConfig, run_dir: Path) -> dict:
                 source.rename(destination)
                 journal.write(json.dumps({"action": "moved", "source": str(source), "trash": str(destination)}) + "\n")
                 journal.flush()
+                os.fsync(journal.fileno())
         references = _references(config)
         for unit in plan["units"]:
             if _reference_hit(unit, root, references):
@@ -672,13 +728,11 @@ def cleanup(config: VaultConfig, run_dir: Path) -> dict:
                "trash_exists": trash.exists(), "packages": packed["packages"], "retained": plan["retained"],
                "finished_at": datetime.now(UTC).isoformat(),
                "space_note": "logical purged bytes are not physical SSD recovery; volume free space includes snapshots and concurrent writes"}
-    write_json(run_dir / "cold-cleanup.receipt.json", receipt)
+    write_json(local_cleanup_receipt, receipt, exclusive=False)
     preflight(config)
+    evidence.mkdir(parents=True, exist_ok=True)
     for name in ("cold-cleanup.intent.json", "cold-cleanup.receipt.json", "cold-moves.jsonl", "cold-purge.jsonl"):
         source = run_dir / name
         if source.exists():
-            with (evidence / name).open("xb") as output:
-                output.write(source.read_bytes())
-            if sha256_file(source) != sha256_file(evidence / name):
-                raise ValueError("NAS cleanup receipt readback differs")
+            _copy_evidence_atomic(source, evidence / name)
     return receipt
