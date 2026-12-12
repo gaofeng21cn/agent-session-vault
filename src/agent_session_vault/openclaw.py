@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
-from contextlib import closing
+from contextlib import closing, contextmanager
 import gzip
 import hashlib
 import json
@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 
 
-OPENCLAW_PROJECTION_VERSION = 2
+OPENCLAW_PROJECTION_VERSION = 3
 _SQLITE_TIMEOUT_SECONDS = 10.0
 _ZSTD_TIMEOUT_SECONDS = 30
 
@@ -108,14 +108,17 @@ def _openclaw_source_signature(source: Path) -> dict[str, int]:
     wal_path = source.with_name(source.name + "-wal")
     try:
         wal_st = wal_path.stat()
-        wal_size, wal_mtime_ns = wal_st.st_size, wal_st.st_mtime_ns
-    except OSError:
-        wal_size, wal_mtime_ns = 0, 0
+    except FileNotFoundError:
+        wal_st = None
     return {
         "source_size": st.st_size,
         "source_mtime_ns": st.st_mtime_ns,
-        "wal_size": wal_size,
-        "wal_mtime_ns": wal_mtime_ns,
+        "source_inode": st.st_ino,
+        "source_ctime_ns": st.st_ctime_ns,
+        "wal_size": wal_st.st_size if wal_st else 0,
+        "wal_mtime_ns": wal_st.st_mtime_ns if wal_st else 0,
+        "wal_inode": wal_st.st_ino if wal_st else 0,
+        "wal_ctime_ns": wal_st.st_ctime_ns if wal_st else 0,
     }
 
 
@@ -134,19 +137,63 @@ def _openclaw_load_watermark(destination: Path) -> dict | None:
         return None
     if payload.get("projector_version") != OPENCLAW_PROJECTION_VERSION:
         return None
-    if payload.get("dest_size") != dest_st.st_size or payload.get("dest_mtime_ns") != dest_st.st_mtime_ns:
+    if not isinstance(payload.get("rows"), dict):
+        return None
+    if (payload.get("dest_inode"), payload.get("dest_size"), payload.get("dest_mtime_ns")) != (
+        dest_st.st_ino, dest_st.st_size, dest_st.st_mtime_ns,
+    ):
         return None
     return payload
 
 
 def _openclaw_write_watermark(destination: Path, payload: dict) -> None:
     watermark_path = _openclaw_watermark_path(destination)
-    temporary = watermark_path.with_name(f"{watermark_path.name}.{os.getpid()}.tmp")
+    fd, filename = tempfile.mkstemp(dir=destination.parent)
+    temporary = Path(filename)
     try:
-        temporary.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         temporary.replace(watermark_path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def _openclaw_projection_lock(destination: Path):
+    # The standalone Fleet job runs on Windows as well as POSIX hosts.
+    with destination.with_name(f".{destination.name}.lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def _openclaw_changed_rows(cursor, table, previous, current):
+    # OpenClaw can repair an earlier row while appending a new one. Check the
+    # stored bytes before decompressing, even when the old last row still exists.
+    prior = previous.pop(table, None)
+    if not isinstance(prior, dict):
+        prior = {}
+    fingerprints = current[table] = {}
+    for rowid, *metadata, payload in cursor:
+        if payload is None:
+            continue
+        digest = hashlib.blake2b(digest_size=16)
+        digest.update(json.dumps(metadata, separators=(",", ":")).encode())
+        digest.update(payload if isinstance(payload, bytes) else payload.encode())
+        key = str(rowid)
+        fingerprints[key] = digest.hexdigest()
+        if prior.pop(key, None) != fingerprints[key]:
+            yield (*metadata, payload)
 
 
 def _openclaw_files_equal(first: Path, second: Path) -> bool:
@@ -168,6 +215,11 @@ def _openclaw_files_equal(first: Path, second: Path) -> bool:
 def openclaw_prepare_sqlite(source: Path, destination: Path) -> None:
     """Snapshot WAL, retain analytics history, and expose no live client tables."""
     destination.parent.mkdir(parents=True, exist_ok=True)
+    with _openclaw_projection_lock(destination):
+        _openclaw_refresh_sqlite(source, destination)
+
+
+def _openclaw_refresh_sqlite(source: Path, destination: Path) -> None:
     source_sig = _openclaw_source_signature(source)
     watermark = _openclaw_load_watermark(destination)
     if watermark is not None and all(watermark.get(key) == value for key, value in source_sig.items()):
@@ -210,17 +262,27 @@ def openclaw_prepare_sqlite(source: Path, destination: Path) -> None:
                 records_changed = True
 
     before_sessions = dict(sessions)
-    event_state = {"count": 0, "max_rowid": 0, "anchor": None}
-    archive_states: dict[str, dict[str, object]] = {}
+    previous_rows = watermark["rows"] if watermark else {}
+    current_rows: dict[str, dict[str, str]] = {}
+
+    def save_progress():
+        dest_st = destination.stat()
+        _openclaw_write_watermark(destination, {
+            "projector_version": OPENCLAW_PROJECTION_VERSION,
+            "dest_inode": dest_st.st_ino,
+            "dest_size": dest_st.st_size,
+            "dest_mtime_ns": dest_st.st_mtime_ns,
+            **source_sig,
+            "rows": current_rows,
+        })
 
     with tempfile.TemporaryDirectory(prefix=".openclaw-", dir=destination.parent) as temporary:
-        snapshot = Path(temporary) / "snapshot.sqlite"
+        # Pin one WAL read snapshot across all queries. Never copy unrelated
+        # private tables or the entire live database to the projection cache.
         with closing(
             sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True, timeout=_SQLITE_TIMEOUT_SECONDS)
-        ) as live:
-            with closing(sqlite3.connect(snapshot, timeout=_SQLITE_TIMEOUT_SECONDS)) as copy:
-                live.backup(copy)
-        with closing(sqlite3.connect(snapshot, timeout=_SQLITE_TIMEOUT_SECONDS)) as database:
+        ) as database:
+            database.execute("BEGIN")
             tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for table in ("sessions", "session_windows"):
                 if table in tables:
@@ -229,120 +291,28 @@ def openclaw_prepare_sqlite(source: Path, destination: Path) -> None:
                     )})
             if "transcript_events" in tables:
                 columns = {row[1] for row in database.execute("PRAGMA table_info(transcript_events)")}
-                blobs = "event_zstd, event_utf8_bytes" if "event_zstd" in columns else "NULL, NULL"
-                total_count, max_rowid = database.execute(
-                    "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM transcript_events"
-                ).fetchone()
-                anchor_row = (
-                    database.execute(
-                        "SELECT session_id, seq, created_at FROM transcript_events WHERE rowid = ?",
-                        (max_rowid,),
-                    ).fetchone()
-                    if max_rowid > 0
-                    else None
+                compressed = "event_zstd" in columns
+                size = "event_utf8_bytes" if "event_utf8_bytes" in columns else "NULL"
+                body_expr = "coalesce(event_json, event_zstd)" if compressed else "event_json"
+                cursor = database.execute(
+                    f"SELECT rowid, session_id, seq, created_at, event_json IS NULL, {size}, {body_expr} "
+                    "FROM transcript_events ORDER BY rowid"
                 )
-                event_state = {
-                    "count": int(total_count),
-                    "max_rowid": int(max_rowid),
-                    "anchor": list(anchor_row) if anchor_row is not None else None,
-                }
-                incremental_from = None
-                if watermark is not None and isinstance(watermark.get("transcript_events"), dict):
-                    prev_ev = watermark["transcript_events"]
-                    prev_max = int(prev_ev.get("max_rowid") or 0)
-                    prev_cnt = int(prev_ev.get("count") or 0)
-                    if total_count >= prev_cnt and max_rowid >= prev_max:
-                        if prev_max == 0 and prev_cnt == 0:
-                            incremental_from = 0
-                        elif prev_max > 0:
-                            prev_anchor = database.execute(
-                                "SELECT session_id, seq, created_at FROM transcript_events WHERE rowid = ?",
-                                (prev_max,),
-                            ).fetchone()
-                            prefix_cnt = database.execute(
-                                "SELECT COUNT(*) FROM transcript_events WHERE rowid <= ?",
-                                (prev_max,),
-                            ).fetchone()[0]
-                            if (
-                                prev_anchor is not None
-                                and list(prev_anchor) == prev_ev.get("anchor")
-                                and int(prefix_cnt) == prev_cnt
-                            ):
-                                incremental_from = prev_max
-                if incremental_from is not None:
-                    cursor = database.execute(
-                        f"SELECT session_id, seq, event_json, created_at, {blobs} "
-                        "FROM transcript_events WHERE rowid > ? ORDER BY session_id,seq",
-                        (incremental_from,),
-                    )
-                else:
-                    cursor = database.execute(
-                        f"SELECT session_id, seq, event_json, created_at, {blobs} "
-                        "FROM transcript_events ORDER BY session_id,seq"
-                    )
-                for sid, seq, text, created_at, blob, size in cursor:
-                    if text is None:
-                        if blob is None:
-                            continue
-                        text = openclaw_decompress(blob, size).decode("utf-8")
+                for sid, seq, created_at, zipped, size, body in _openclaw_changed_rows(
+                    cursor, "transcript_events", previous_rows, current_rows
+                ):
+                    text = openclaw_decompress(body, size) if zipped else body
                     add(sid, seq, json.loads(text), created_at)
 
             for table in ("session_transcript_archives", "session_transcript_cold_archives"):
                 if table not in tables:
                     continue
                 encoding_expr = "encoding" if table == "session_transcript_archives" else "'zstd'"
-                arc_count, arc_max_rowid = database.execute(
-                    f"SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM {table} WHERE archive_blob IS NOT NULL"
-                ).fetchone()
-                arc_anchor_row = (
-                    database.execute(
-                        f"SELECT session_id, length(archive_blob) FROM {table} WHERE rowid = ?",
-                        (arc_max_rowid,),
-                    ).fetchone()
-                    if arc_max_rowid > 0
-                    else None
+                cursor = database.execute(
+                    f"SELECT rowid, session_id, {encoding_expr}, archive_blob FROM {table} "
+                    "WHERE archive_blob IS NOT NULL ORDER BY rowid"
                 )
-                archive_states[table] = {
-                    "count": int(arc_count),
-                    "max_rowid": int(arc_max_rowid),
-                    "anchor": list(arc_anchor_row) if arc_anchor_row is not None else None,
-                }
-                arc_incremental_from = None
-                if watermark is not None and isinstance(watermark.get("archives"), dict):
-                    prev_arc = watermark["archives"].get(table)
-                    if isinstance(prev_arc, dict):
-                        prev_arc_max = int(prev_arc.get("max_rowid") or 0)
-                        prev_arc_cnt = int(prev_arc.get("count") or 0)
-                        if arc_count >= prev_arc_cnt and arc_max_rowid >= prev_arc_max:
-                            if prev_arc_max == 0 and prev_arc_cnt == 0:
-                                arc_incremental_from = 0
-                            elif prev_arc_max > 0:
-                                check_arc_anchor = database.execute(
-                                    f"SELECT session_id, length(archive_blob) FROM {table} WHERE rowid = ?",
-                                    (prev_arc_max,),
-                                ).fetchone()
-                                prefix_arc_cnt = database.execute(
-                                    f"SELECT COUNT(*) FROM {table} WHERE archive_blob IS NOT NULL AND rowid <= ?",
-                                    (prev_arc_max,),
-                                ).fetchone()[0]
-                                if (
-                                    check_arc_anchor is not None
-                                    and list(check_arc_anchor) == prev_arc.get("anchor")
-                                    and int(prefix_arc_cnt) == prev_arc_cnt
-                                ):
-                                    arc_incremental_from = prev_arc_max
-                if arc_incremental_from is not None:
-                    arc_cursor = database.execute(
-                        f"SELECT session_id, archive_blob, {encoding_expr} FROM {table} "
-                        "WHERE archive_blob IS NOT NULL AND rowid > ?",
-                        (arc_incremental_from,),
-                    )
-                else:
-                    arc_cursor = database.execute(
-                        f"SELECT session_id, archive_blob, {encoding_expr} FROM {table} "
-                        "WHERE archive_blob IS NOT NULL"
-                    )
-                for sid, blob, encoding in arc_cursor:
+                for sid, encoding, blob in _openclaw_changed_rows(cursor, table, previous_rows, current_rows):
                     payload = openclaw_decompress(blob) if encoding == "zstd" else blob
                     for seq, line in enumerate(payload.decode("utf-8").splitlines()):
                         if line.strip():
@@ -351,18 +321,7 @@ def openclaw_prepare_sqlite(source: Path, destination: Path) -> None:
                             add(sid, seq, event, timestamp if isinstance(timestamp, (int, float)) else 0)
 
         if destination.is_file() and watermark is not None and not records_changed and sessions == before_sessions:
-            dest_st = destination.stat()
-            _openclaw_write_watermark(
-                destination,
-                {
-                    "projector_version": OPENCLAW_PROJECTION_VERSION,
-                    "dest_size": dest_st.st_size,
-                    "dest_mtime_ns": dest_st.st_mtime_ns,
-                    **source_sig,
-                    "transcript_events": event_state,
-                    "archives": archive_states,
-                },
-            )
+            save_progress()
             return
 
         output = Path(temporary) / "projection.sqlite"
@@ -383,19 +342,15 @@ def openclaw_prepare_sqlite(source: Path, destination: Path) -> None:
                 sequence_by_session[sid] = seq + 1
                 target.execute("INSERT INTO transcript_events VALUES(?,?,?,?)", (sid, seq, text, created_at))
         if not destination.is_file() or not _openclaw_files_equal(destination, output):
+            with output.open("rb") as handle:
+                os.fsync(handle.fileno())
             output.replace(destination)
-        dest_st = destination.stat()
-        _openclaw_write_watermark(
-            destination,
-            {
-                "projector_version": OPENCLAW_PROJECTION_VERSION,
-                "dest_size": dest_st.st_size,
-                "dest_mtime_ns": dest_st.st_mtime_ns,
-                **source_sig,
-                "transcript_events": event_state,
-                "archives": archive_states,
-            },
-        )
+        with closing(
+            sqlite3.connect(destination.resolve().as_uri() + "?mode=ro", uri=True, timeout=_SQLITE_TIMEOUT_SECONDS)
+        ) as written:
+            if written.execute("SELECT COUNT(*) FROM transcript_events").fetchone()[0] != len(records):
+                raise sqlite3.DatabaseError("Incomplete OpenClaw projection")
+        save_progress()
 
 
 def openclaw_projection_files(source_root: Path, cache_root: Path, dry_run: bool = False):
