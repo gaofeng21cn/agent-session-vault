@@ -144,8 +144,13 @@ def _open_zstd_text(path: Path):
         assert process.stdout is not None
         yield process.stdout
         process.stdout.close()
+        try:
+            returncode = process.wait(timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            process.wait()
+            raise OSError("zstd decompression timed out") from exc
         stderr = process.stderr.read() if process.stderr is not None else ""
-        returncode = process.wait()
         if returncode != 0:
             raise OSError(stderr.strip() or f"zstd exited with {returncode}")
     finally:
@@ -155,7 +160,11 @@ def _open_zstd_text(path: Path):
             process.stderr.close()
         if process.poll() is None:
             process.terminate()
-            process.wait()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 def _timestamp(value: object) -> str | None:
@@ -580,7 +589,7 @@ def _capture_openclaw_sqlite(path: Path, destination: Path) -> bool:
     try:
         source_uri = path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(source_uri, uri=True, timeout=30.0)) as src_conn:
-            with closing(sqlite3.connect(destination)) as dst_conn:
+            with closing(sqlite3.connect(destination, timeout=10.0)) as dst_conn:
                 src_conn.backup(dst_conn)
                 dst_conn.execute("PRAGMA journal_mode=DELETE")
         for suffix in ("-wal", "-shm", "-journal"):

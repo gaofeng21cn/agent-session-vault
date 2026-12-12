@@ -243,3 +243,59 @@ def test_openclaw_projector_upgrade_keeps_other_clients_incremental(tmp_path):
     second = refresh_local_home_projection(config)
     assert second.files_written == 1
     assert second.files_skipped == 1
+
+
+def test_se009_incremental_watermark_skips_redundant_decompression(tmp_path, monkeypatch):
+    import agent_session_vault.openclaw as openclaw_mod
+
+    source = tmp_path / "live.sqlite"
+    destination = tmp_path / "cache" / "openclaw-agent.sqlite"
+    decompress_calls = 0
+    real_decompress = openclaw_mod.openclaw_decompress
+
+    def counted_decompress(payload: bytes, expected_size: int | None = None) -> bytes:
+        nonlocal decompress_calls
+        decompress_calls += 1
+        return real_decompress(payload, expected_size)
+
+    monkeypatch.setattr(openclaw_mod, "openclaw_decompress", counted_decompress)
+
+    with _database(source) as connection:
+        _insert(connection, 1, _event("e1", 1791331200001), True)
+        _insert(connection, 2, _event("e2", 1791331200002), True)
+        connection.execute(
+            "INSERT INTO session_transcript_archives VALUES(?,?,?)",
+            ("session-a", "zstd", _compress(json.dumps(_event("arc1", 1791331199000)))),
+        )
+        connection.commit()
+
+        openclaw_prepare_sqlite(source, destination)
+        assert decompress_calls == 3
+        assert {row.get("id") for row in _rows(destination)} == {"e1", "e2", "arc1"}
+
+        # 1) Unchanged source + WAL short-circuits via stat watermark with zero decompressions
+        decompress_calls = 0
+        before_mtime = destination.stat().st_mtime_ns
+        openclaw_prepare_sqlite(source, destination)
+        assert decompress_calls == 0
+        assert destination.stat().st_mtime_ns == before_mtime
+
+        # 2) Appending one new compressed transcript row decompresses ONLY the delta row (not old rows or archives)
+        _insert(connection, 3, _event("e3", 1791331200003), True)
+        openclaw_prepare_sqlite(source, destination)
+        assert decompress_calls == 1
+        assert {row.get("id") for row in _rows(destination)} == {"e1", "e2", "e3", "arc1"}
+
+        # 3) Appending a non-analytics user row updates watermark without rewriting destination
+        decompress_calls = 0
+        dest_mtime_before_user = destination.stat().st_mtime_ns
+        _insert(
+            connection,
+            4,
+            {"type": "message", "id": "u1", "message": {"role": "user", "content": "hello"}},
+            True,
+        )
+        openclaw_prepare_sqlite(source, destination)
+        assert decompress_calls == 1
+        assert destination.stat().st_mtime_ns == dest_mtime_before_user
+

@@ -241,8 +241,17 @@ def _open_codex_session_text(path: Path):
                 yield handle
             finally:
                 handle.close()
+                try:
+                    returncode = process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    if process.stderr:
+                        process.stderr.close()
+                    raise
                 stderr = process.stderr.read().decode("utf-8", errors="replace") if process.stderr else ""
-                returncode = process.wait()
+                if process.stderr:
+                    process.stderr.close()
                 if returncode != 0:
                     raise subprocess.CalledProcessError(returncode, process.args, stderr=stderr)
             return
@@ -379,9 +388,9 @@ def _prepare_zcode_usage_projection(config: VaultConfig) -> str:
     snapshot.unlink(missing_ok=True)
     try:
         source_uri = source_db.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(source_uri, uri=True)) as source, closing(sqlite3.connect(snapshot)) as target:
+        with closing(sqlite3.connect(source_uri, uri=True, timeout=10.0)) as source, closing(sqlite3.connect(snapshot, timeout=10.0)) as target:
             source.backup(target)
-        with closing(sqlite3.connect(snapshot)) as connection:
+        with closing(sqlite3.connect(snapshot, timeout=10.0)) as connection:
             rows = connection.execute(
                 "SELECT id, session_id, model_id, started_at, "
                 "input_tokens, output_tokens, reasoning_tokens, "
@@ -943,9 +952,9 @@ def _prepare_zcode_usage_projection(source_home, state_dir):
         snapshot.unlink()
     try:
         source_uri = source_db.resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(source_uri, uri=True)) as source, closing(sqlite3.connect(snapshot)) as target:
+        with closing(sqlite3.connect(source_uri, uri=True, timeout=10.0)) as source, closing(sqlite3.connect(snapshot, timeout=10.0)) as target:
             source.backup(target)
-        with closing(sqlite3.connect(snapshot)) as connection:
+        with closing(sqlite3.connect(snapshot, timeout=10.0)) as connection:
             rows = connection.execute(
                 "SELECT id, session_id, model_id, started_at, "
                 "input_tokens, output_tokens, reasoning_tokens, "
