@@ -365,7 +365,7 @@ class ResticRepository:
         tags: tuple[str, ...] = (),
         snapshot_ids: tuple[str, ...] = (),
     ) -> list[ResticSnapshotInfo]:
-        args = ["snapshots", "--json"]
+        args = ["snapshots", "--no-lock", "--json"]
         for tag in tags:
             args.extend(["--tag", tag])
         args.extend(snapshot_ids)
